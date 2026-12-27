@@ -7,6 +7,7 @@
 #include "txdb.h"
 #include "miner.h"
 #include "kernel.h"
+#include "net.h"
 
 #include <memory>
 
@@ -112,7 +113,7 @@ public:
 CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake, int64_t* pFees)
 {
     // Create new block
-    auto_ptr<CBlock> pblock(new CBlock());
+    std::unique_ptr<CBlock> pblock(new CBlock());
     if (!pblock.get())
         return NULL;
 
@@ -542,7 +543,12 @@ void StakeMiner(CWallet *pwallet)
                 return;
         }
 
-        while (vNodes.empty() || IsInitialBlockDownload())
+        // Don't stake (or work out stake weight) while downloading the chain:
+        // IsInitialBlockDownload alone turns false whenever no block has
+        // arrived for 10 seconds, even years behind, and once past the last
+        // checkpoint. fCatchingUp: our newest block is over an hour old and
+        // our peers agree we're well behind.
+        while (vNodes.empty() || IsInitialBlockDownload() || fCatchingUp)
         {
             nLastCoinStakeSearchInterval = 0;
             fTryToSync = true;
@@ -556,28 +562,51 @@ void StakeMiner(CWallet *pwallet)
             fTryToSync = false;
             if (vNodes.size() < 3 || nBestHeight < GetNumBlocksOfPeers())
             {
-                MilliSleep(60000);
+                // (in steps, so closing the wallet doesn't wait for it)
+                for (int i = 0; i < 60 && !fShutdown; i++)
+                    MilliSleep(1000);
                 continue;
             }
         }
 
-        //
-        // Create new block
-        //
-        int64_t nFees;
-        auto_ptr<CBlock> pblock(CreateNewBlock(pwallet, true, &nFees));
-        if (!pblock.get())
-            return;
-
-        // Trying to sign a block
-        if (pblock->SignBlock(*pwallet, nFees))
+        // One coin or transaction that can't be handled (a reward past the
+        // maximum amount, say) must not end the staking thread: an exception
+        // that leaves a thread closes the whole wallet
+        try
         {
-            SetThreadPriority(THREAD_PRIORITY_NORMAL);
-            CheckStake(pblock.get(), *pwallet);
-            SetThreadPriority(THREAD_PRIORITY_LOWEST);
-            MilliSleep(500);
+            //
+            // Create new block
+            //
+            int64_t nFees;
+            std::unique_ptr<CBlock> pblock(CreateNewBlock(pwallet, true, &nFees));
+            if (!pblock.get())
+            {
+                // Try again: returning here ended staking until the next restart
+                MilliSleep(1000);
+                continue;
+            }
+
+            // Trying to sign a block
+            if (pblock->SignBlock(*pwallet, nFees))
+            {
+                SetThreadPriority(THREAD_PRIORITY_NORMAL);
+                CheckStake(pblock.get(), *pwallet);
+                SetThreadPriority(THREAD_PRIORITY_LOWEST);
+                MilliSleep(500);
+            }
+            else
+                MilliSleep(nMinerSleep);
         }
-        else
-            MilliSleep(nMinerSleep);
+        catch (const boost::thread_interrupted&)
+        {
+            throw;
+        }
+        catch (const std::exception& e)
+        {
+            printf("StakeMiner: %s; trying again in a minute\n", e.what());
+            nLastCoinStakeSearchInterval = 0;
+            for (int i = 0; i < 60 && !fShutdown; i++)
+                MilliSleep(1000);
+        }
     }
 }

@@ -1,0 +1,665 @@
+# Builds bitFlowers (PETAL) on GitHub's build machines:
+#   Linux         bitFlowersd and bitFlowers-qt          Ubuntu 24.04, x86_64
+#   Ubuntu 18.04  bitFlowersd and bitFlowers-qt          for older Linux (glibc 2.27)
+#   Windows       bitFlowersd.exe and bitFlowers-qt.exe  64-bit, self-contained (MSYS2 UCRT64)
+#                 (32-bit Windows: build-win32.yml)
+#   macOS         bitFlowersd and bitFlowers.app (.dmg)  Apple Silicon and Intel
+# Each daemon is smoke-tested after it's built (contrib/ci/smoke-test.sh).
+# Builds use make -k so a failing build reports all of its errors at once.
+#
+# Every push keeps the binaries as downloadable "artifacts" on the run's page.
+# A release: push a version tag (git tag v3.0.0.0 && git push origin v3.0.0.0),
+# or run this workflow by hand (Actions > Build > Run workflow) with a release
+# tag. Every file is published as a .zip on the GitHub release, with
+# doc/release-notes-<version>.md as the notes if that file exists.
+
+name: Build
+
+# Documentation-only changes don't need new binaries (tag pushes always build)
+on:
+  push:
+    branches: [ main, modern-linux-build ]
+    tags: [ 'v*' ]
+    paths-ignore: [ '**.md', 'doc/**', 'README', 'INSTALL', 'UPDATE-LOG' ]
+  pull_request:
+    paths-ignore: [ '**.md', 'doc/**', 'README', 'INSTALL', 'UPDATE-LOG' ]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to build files for (e.g. v3.0.0.0): rebuilds an existing release, or creates it (and the tag) on this commit; leave empty for a normal build'
+        required: false
+        default: ''
+
+# A new commit cancels the older build of the same branch, but a release build
+# (tag, or release_tag given) has a group of its own and is never cancelled
+concurrency:
+  group: build-${{ github.ref }}-${{ inputs.release_tag || 'ci' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag }}
+
+permissions:
+  contents: read
+
+# ccache keeps compiled objects between runs, so only changed files are
+# recompiled. Libraries built here (Berkeley DB, qrencode) are cached by
+# version; bump the "-v1" in their cache keys after changing how they're built.
+env:
+  CCACHE_COMPILERCHECK: content
+  CCACHE_MAXSIZE: 500M
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+
+jobs:
+  linux-daemon:
+    name: Linux daemon
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libssl-dev libdb++-dev \
+            libboost-system-dev libboost-filesystem-dev libboost-program-options-dev \
+            libboost-thread-dev libboost-chrono-dev libminiupnpc-dev zlib1g-dev ccache
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-linux-daemon-${{ github.sha }}
+          restore-keys: ccache-linux-daemon-
+
+      - name: Build bitFlowersd
+        run: |
+          export CCACHE_DIR="$RUNNER_TEMP/ccache"
+          cd src
+          mkdir -p obj/zerocoin
+          # STATIC=1 links Boost, Berkeley DB, OpenSSL and miniupnpc statically
+          make -k -f makefile.unix -j"$(nproc)" USE_UPNP=1 STATIC=1 CXX="ccache g++" CC="ccache gcc"
+          strip bitFlowersd
+          ccache -s
+
+      - name: Check the binary
+        run: |
+          file src/bitFlowersd
+          ldd src/bitFlowersd
+          if ldd src/bitFlowersd | grep -E 'libboost|libdb_cxx|libdb-[0-9]|libssl|libcrypto\.|miniupnpc'; then
+            echo "bitFlowersd should not need the shared libraries listed above"; exit 1
+          fi
+
+      - name: Smoke test
+        run: contrib/ci/smoke-test.sh src/bitFlowersd
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bitFlowersd-linux-x86_64
+          path: src/bitFlowersd
+
+  linux-qt:
+    name: Linux wallet
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libssl-dev libdb++-dev \
+            libboost-system-dev libboost-filesystem-dev libboost-program-options-dev \
+            libboost-thread-dev libboost-chrono-dev libminiupnpc-dev zlib1g-dev \
+            qtbase5-dev qttools5-dev-tools cmake ccache
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-linux-qt-${{ github.sha }}
+          restore-keys: ccache-linux-qt-
+
+      - uses: actions/cache@v4
+        id: qrcache
+        with:
+          path: ${{ runner.temp }}/qrencode
+          key: linux-qrencode-4.1.1-ubuntu24.04-v1
+
+      # Ubuntu's libqrencode-dev has no static library, so build one
+      - name: Build static libqrencode
+        if: steps.qrcache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch v4.1.1 https://github.com/fukuchi/libqrencode.git "$RUNNER_TEMP/libqrencode"
+          cmake -S "$RUNNER_TEMP/libqrencode" -B "$RUNNER_TEMP/qrbuild" \
+            -DBUILD_SHARED_LIBS=OFF -DWITH_TOOLS=NO -DWITH_TESTS=NO -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/qrencode"
+          cmake --build "$RUNNER_TEMP/qrbuild" -j"$(nproc)"
+          cmake --install "$RUNNER_TEMP/qrbuild"
+
+      - name: Build bitFlowers-qt
+        run: |
+          # RELEASE=1 links Boost, Berkeley DB, OpenSSL, miniupnpc, qrencode and
+          # zlib statically, so only Qt 5 and the C/C++ runtime come from the system
+          export CCACHE_DIR="$RUNNER_TEMP/ccache"
+          QMAKE=/usr/lib/qt5/bin/qmake
+          [ -x "$QMAKE" ] || QMAKE="qmake -qt=qt5"
+          $QMAKE RELEASE=1 USE_UPNP=1 USE_QRCODE=1 "CONFIG+=release" "CONFIG-=debug_and_release" \
+            "QMAKE_CC=ccache gcc" "QMAKE_CXX=ccache g++" "QMAKE_LINK=g++" \
+            "QRENCODE_INCLUDE_PATH=$RUNNER_TEMP/qrencode/include" "QRENCODE_LIB_PATH=$RUNNER_TEMP/qrencode/lib" \
+            bitFlowers-qt.pro
+          make -k -j"$(nproc)"
+          strip bitFlowers-qt
+          ccache -s
+
+      - name: Check the binary
+        run: |
+          file bitFlowers-qt
+          ldd bitFlowers-qt
+          # (libdbus is D-Bus, used by Qt, not Berkeley DB)
+          if ldd bitFlowers-qt | grep -E 'libboost|libdb_cxx|libdb-[0-9]|libssl|libcrypto\.|miniupnpc|qrencode'; then
+            echo "bitFlowers-qt should not need the shared libraries listed above"; exit 1
+          fi
+
+      # Start the wallet without a screen (Qt's offscreen platform) and check
+      # it gets as far as loading the wallet and block index
+      - name: Start the wallet
+        run: |
+          D="$RUNNER_TEMP/qtdata"; mkdir -p "$D"
+          printf 'connect=127.0.0.1:1\nlisten=0\ndnsseed=0\nupnp=0\n' > "$D/bitFlowers.conf"
+          QT_QPA_PLATFORM=offscreen ./bitFlowers-qt -datadir="$D" -min > qt.log 2>&1 &
+          PID=$!
+          for i in $(seq 1 90); do
+            grep -q "Done loading" "$D/debug.log" 2>/dev/null && break
+            sleep 1
+          done
+          kill $PID 2>/dev/null || true
+          cat qt.log
+          tail -n 30 "$D/debug.log" || true
+          grep -q "Done loading" "$D/debug.log"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bitFlowers-qt-linux-x86_64
+          path: bitFlowers-qt
+
+  windows:
+    name: Windows daemon and wallet
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          # MSYS2 dropped static Qt 5 for MINGW64 in Nov 2026; UCRT64 still has it.
+          # UCRT is built into Windows 10 and 11 (Windows 7/8.1 need update KB2999226).
+          msystem: UCRT64
+          update: true
+          install: >-
+            make
+            git
+            diffutils
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-boost
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-miniupnpc
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-qt5-static
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ccache
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-windows-ucrt-${{ github.sha }}
+          restore-keys: ccache-windows-ucrt-
+
+      - uses: actions/cache@v4
+        id: depcache
+        with:
+          path: |
+            ${{ runner.temp }}/bdb-install
+            ${{ runner.temp }}/qrencode
+          key: windows-deps-ucrt64-bdb5.3.28-qrencode4.1.1-v1
+
+      # Berkeley DB 5.3 (Sleepycat license), the same version the Linux builds
+      # use. MSYS2 only ships 6.x, which is AGPL-licensed and a DLL.
+      - name: Build static Berkeley DB 5.3.28
+        if: steps.depcache.outputs.cache-hit != 'true'
+        run: |
+          T="$(cygpath -u "$RUNNER_TEMP")"
+          git clone --depth 1 --branch v5.3.28 https://github.com/berkeleydb/libdb.git "$T/bdb"
+          cd "$T/bdb"
+          # Rename a function that clashes with a GCC built-in
+          sed -i 's/__atomic_compare_exchange/__atomic_compare_exchange_db/g' src/dbinc/atomic.h
+          cd build_unix
+          # 2012-era C: build as C17 and relax GCC 14+'s stricter defaults
+          export CFLAGS="-O2 -std=gnu17 -Wno-incompatible-pointer-types -Wno-int-conversion -Wno-implicit-function-declaration"
+          export CXXFLAGS="-O2"
+          ../dist/configure --host=x86_64-w64-mingw32 --build=x86_64-w64-mingw32 \
+            --enable-mingw --enable-cxx --disable-shared --disable-replication \
+            --prefix="$T/bdb-install"
+          make -j"$(nproc)" libdb.a libdb_cxx.a
+          make install_lib install_include
+          ls "$T/bdb-install/lib" "$T/bdb-install/include"
+
+      # MSYS2 only ships qrencode as a DLL; build a static copy so the wallet
+      # stays a single self-contained .exe
+      - name: Build static libqrencode
+        if: steps.depcache.outputs.cache-hit != 'true'
+        run: |
+          T="$(cygpath -u "$RUNNER_TEMP")"
+          git clone --depth 1 --branch v4.1.1 https://github.com/fukuchi/libqrencode.git "$T/libqrencode"
+          cmake -S "$T/libqrencode" -B "$T/qrbuild" -G "MSYS Makefiles" \
+            -DBUILD_SHARED_LIBS=OFF -DWITH_TOOLS=NO -DWITH_TESTS=NO -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$T/qrencode"
+          cmake --build "$T/qrbuild" -j"$(nproc)"
+          cmake --install "$T/qrbuild"
+          ls "$T/qrencode/lib"
+
+      - name: Build LevelDB
+        run: |
+          export CCACHE_DIR="$(cygpath -m "$RUNNER_TEMP/ccache")"
+          cd src/leveldb
+          make TARGET_OS=NATIVE_WINDOWS -j"$(nproc)" CC="ccache gcc" CXX="ccache g++" libleveldb.a libmemenv.a
+
+      - name: Build bitFlowersd.exe
+        run: |
+          BDB="$(cygpath -u "$RUNNER_TEMP/bdb-install")"
+          export CCACHE_DIR="$(cygpath -m "$RUNNER_TEMP/ccache")"
+          cd src
+          mkdir -p obj/zerocoin
+          make -k -f makefile.mingw -j"$(nproc)" CC="ccache gcc" CXX="ccache g++" MINGW_PREFIX=/ucrt64 \
+            BDB_INCLUDE_PATH="$BDB/include" BDB_LIB_PATH="$BDB/lib"
+          strip bitFlowersd.exe
+
+      - name: Build bitFlowers-qt.exe
+        run: |
+          QR="$(cygpath -m "$RUNNER_TEMP/qrencode")"
+          BDB="$(cygpath -m "$RUNNER_TEMP/bdb-install")"
+          export CCACHE_DIR="$(cygpath -m "$RUNNER_TEMP/ccache")"
+          # boost_system is header-only and newer Boost releases don't ship it
+          [ -f /ucrt64/lib/libboost_system-mt.a ] || NOSYS="NO_BOOST_SYSTEM_LIB=1"
+          /ucrt64/qt5-static/bin/qmake USE_UPNP=1 USE_QRCODE=1 $NOSYS "BOOST_LIB_SUFFIX=-mt" \
+            "CONFIG+=release" "CONFIG-=debug_and_release" \
+            "QMAKE_CC=ccache gcc" "QMAKE_CXX=ccache g++" "QMAKE_LINK=g++" \
+            "BDB_INCLUDE_PATH=$BDB/include" "BDB_LIB_PATH=$BDB/lib" \
+            "QRENCODE_INCLUDE_PATH=$QR/include" "QRENCODE_LIB_PATH=$QR/lib" bitFlowers-qt.pro
+          make -k -j"$(nproc)"
+          strip bitFlowers-qt.exe
+          ccache -s
+
+      # The .exe files must run on their own: fail if they need any DLL that
+      # isn't part of Windows itself
+      - name: Check the binaries are self-contained
+        run: |
+          for f in src/bitFlowersd.exe bitFlowers-qt.exe; do
+            file "$f"
+            ldd "$f"
+            if ldd "$f" | grep '=>' | grep -vi '/c/windows/'; then
+              echo "$f depends on non-system DLLs (listed above)"; exit 1
+            fi
+          done
+
+      - name: Smoke test
+        run: contrib/ci/smoke-test.sh src/bitFlowersd.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bitFlowersd-windows-x86_64
+          path: src/bitFlowersd.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bitFlowers-qt-windows-x86_64
+          path: bitFlowers-qt.exe
+
+  # Ubuntu 18.04 builds, for older Linux systems: the daemon and the GUI wallet,
+  # built inside an Ubuntu 18.04 container (glibc 2.27, Qt 5.9), so they run on
+  # 18.04 and anything newer. GitHub no longer has 18.04 runners.
+  ubuntu1804:
+    name: Ubuntu 18.04 daemon and wallet
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build in an Ubuntu 18.04 container
+        run: |
+          docker run --rm -v "$PWD":/src -w /src ubuntu:18.04 bash contrib/ci/build-ubuntu1804.sh
+          sudo chown -R "$(id -u):$(id -g)" .
+
+      - name: Check the binaries
+        run: |
+          file src/bitFlowersd bitFlowers-qt
+          ldd bitFlowers-qt
+          # newest glibc symbol each needs (18.04 has 2.27)
+          for b in src/bitFlowersd bitFlowers-qt; do
+            objdump -T "$b" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n1
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bitFlowersd-ubuntu18.04-x86_64
+          path: src/bitFlowersd
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bitFlowers-qt-ubuntu18.04-x86_64
+          path: bitFlowers-qt
+
+  # macOS: Apple Silicon and Intel, the daemon and the wallet app (.dmg). The
+  # app is signed ad hoc (not notarised), so the first time it's opened macOS
+  # asks: right-click > Open.
+  macos:
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macos-15's Apple Silicon pool sometimes runs short of machines and
+          # cancels the job unstarted: retry-apple-silicon.yml re-runs it
+          - runner: macos-15
+            arch: arm64
+            gui: true
+          - runner: macos-15-intel
+            arch: x86_64
+            gui: true
+    steps:
+      - uses: actions/checkout@v4
+
+      # Homebrew's libraries are built for this runner's macOS version, so
+      # that's the oldest macOS the binaries can claim to run on
+      - name: Set the minimum macOS version
+        run: echo "MACOSX_DEPLOYMENT_TARGET=$(sw_vers -productVersion | cut -d. -f1).0" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: |
+          if [ "${{ matrix.arch }}" = arm64 ]; then
+            brew install boost openssl@3 miniupnpc automake ccache qrencode qt@5
+            echo "QTDIR=$(brew --prefix qt@5)" >> "$GITHUB_ENV"
+          else
+            # Homebrew no longer has ready-built Intel packages and compiles
+            # everything from source (over half an hour), so the Intel job
+            # builds its few libraries itself (next step, cached) and gets Qt's
+            # own 5.15.2 Intel binaries. No ccache here: a stand-in just runs
+            # the compiler.
+            mkdir -p "$RUNNER_TEMP/bin"
+            printf '#!/bin/sh\n[ "$1" = -s ] && exit 0\nexec "$@"\n' > "$RUNNER_TEMP/bin/ccache"
+            chmod +x "$RUNNER_TEMP/bin/ccache"
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+            D="$RUNNER_TEMP/deps"
+            echo "DEPS=$D" >> "$GITHUB_ENV"
+            echo "MAKEDEPS=BOOST_PREFIX=$D OPENSSL_PREFIX=$D MINIUPNPC_PREFIX=$D" >> "$GITHUB_ENV"
+            pip3 install --break-system-packages aqtinstall
+            python3 -m aqt install-qt mac desktop 5.15.2 clang_64 -O "$RUNNER_TEMP/Qt"
+            QTDIR="$RUNNER_TEMP/Qt/5.15.2/clang_64"
+            # Qt 5.15.2 still links the AGL framework, which current macOS SDKs dropped
+            sed -i '' 's/-framework AGL//g' "$QTDIR/mkspecs/common/mac.conf"
+            echo "QTDIR=$QTDIR" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/cache@v4
+        id: depscache
+        if: matrix.arch == 'x86_64'
+        with:
+          path: ${{ runner.temp }}/deps
+          key: macos-x86_64-deps-boost1.84.0-openssl3.0.15-miniupnpc2.2.8-qrencode4.1.1-${{ env.MACOSX_DEPLOYMENT_TARGET }}-v1
+
+      # Intel: static Boost, OpenSSL, miniupnpc and qrencode, built once and cached
+      - name: Build the libraries (Intel)
+        if: matrix.arch == 'x86_64' && steps.depscache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          D="$RUNNER_TEMP/deps"; S="$RUNNER_TEMP/depsrc"; mkdir -p "$D" "$S"
+          N="$(sysctl -n hw.ncpu)"
+          git -c advice.detachedHead=false clone -q --depth 1 --branch openssl-3.0.15 https://github.com/openssl/openssl.git "$S/openssl"
+          (cd "$S/openssl" && ./Configure darwin64-x86_64-cc no-shared no-tests --prefix="$D" --libdir=lib \
+            && make -j"$N" build_sw && make install_sw)
+          curl -sSfL -o "$S/boost.tar.gz" https://archives.boost.io/release/1.84.0/source/boost_1_84_0.tar.gz
+          tar -xzf "$S/boost.tar.gz" -C "$S"
+          (cd "$S/boost_1_84_0" && ./bootstrap.sh --with-libraries=system,filesystem,program_options,thread,chrono \
+            && ./b2 -j"$N" link=static threading=multi variant=release cxxflags="-std=c++17" \
+                 --layout=system --prefix="$D" install > "$S/boost.log" 2>&1) || { tail -50 "$S/boost.log"; exit 1; }
+          git -c advice.detachedHead=false clone -q --depth 1 --branch miniupnpc_2_2_8 https://github.com/miniupnp/miniupnp.git "$S/miniupnp"
+          cmake -S "$S/miniupnp/miniupnpc" -B "$S/upnpbuild" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$D" \
+            -DUPNPC_BUILD_STATIC=ON -DUPNPC_BUILD_SHARED=OFF -DUPNPC_BUILD_TESTS=OFF -DUPNPC_BUILD_SAMPLE=OFF
+          cmake --build "$S/upnpbuild" -j"$N" && cmake --install "$S/upnpbuild"
+          git -c advice.detachedHead=false clone -q --depth 1 --branch v4.1.1 https://github.com/fukuchi/libqrencode.git "$S/qrencode"
+          cmake -S "$S/qrencode" -B "$S/qrbuild" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$D" \
+            -DBUILD_SHARED_LIBS=OFF -DWITH_TOOLS=NO -DWITH_TESTS=NO -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build "$S/qrbuild" -j"$N" && cmake --install "$S/qrbuild"
+          ls "$D/lib"
+
+      - uses: actions/cache@v4
+        id: bdbcache
+        with:
+          path: ${{ runner.temp }}/bdb
+          key: macos-${{ matrix.arch }}-bdb5.3.28-${{ env.MACOSX_DEPLOYMENT_TARGET }}-v5
+
+      # Homebrew's berkeley-db@5 has no static libraries, so build Berkeley DB
+      # 5.3 here (the same version as the other platforms)
+      - name: Build static Berkeley DB 5.3.28
+        if: steps.bdbcache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch v5.3.28 https://github.com/berkeleydb/libdb.git "$RUNNER_TEMP/bdbsrc"
+          cd "$RUNNER_TEMP/bdbsrc"
+          # Rename a function that clashes with a compiler built-in, and a macro
+          # that clashes with libc++'s <atomic>
+          sed -i '' 's/__atomic_compare_exchange/__atomic_compare_exchange_db/g' src/dbinc/atomic.h
+          grep -rl 'atomic_init(' src | xargs sed -i '' 's/atomic_init(/atomic_init_db(/g'
+          # Its 2013 config.guess/config.sub don't know Apple Silicon; use automake's
+          if [ "${{ matrix.arch }}" = arm64 ]; then
+            AM="$(ls -d "$(brew --prefix automake)"/share/automake-* | head -n 1)"
+            cp "$AM/config.guess" "$AM/config.sub" dist/
+          fi
+          cd build_unix
+          # 2012-era C: build it as such (-std=gnu89) and relax Clang's newer
+          # errors; otherwise configure's own test programs fail to compile and
+          # it misdetects the platform. Leave the mutex type to configure: on
+          # macOS it avoids pthread mutexes and picks spin locks (Apple
+          # Silicon) or x86-64 assembly (Intel), as Homebrew's build does.
+          # Forcing pthread mutexes made opening the database fail.
+          CC=clang CXX=clang++ \
+          CFLAGS="-O2 -std=gnu89 -Wno-error=implicit-int -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-function-pointer-types -Wno-error=incompatible-pointer-types" \
+          CXXFLAGS="-O2" \
+            ../dist/configure --enable-cxx --disable-shared --disable-replication --with-pic \
+            --prefix="$RUNNER_TEMP/bdb"
+          make -j"$(sysctl -n hw.ncpu)" libdb.a libdb_cxx.a
+          make install_lib install_include
+          ls "$RUNNER_TEMP/bdb/lib" "$RUNNER_TEMP/bdb/include"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-macos-${{ matrix.arch }}-${{ github.sha }}
+          restore-keys: ccache-macos-${{ matrix.arch }}-
+
+      - name: Build bitFlowersd
+        run: |
+          export CCACHE_DIR="$RUNNER_TEMP/ccache"
+          cd src
+          mkdir -p obj/zerocoin
+          # STATIC=1 links Homebrew's static libraries, so the binary runs on
+          # Macs without Homebrew
+          make -k -f makefile.osx -j"$(sysctl -n hw.ncpu)" STATIC=1 CXX="ccache clang++" CC="ccache clang" $MAKEDEPS \
+            BDB_PREFIX="$RUNNER_TEMP/bdb"
+          strip bitFlowersd
+          ccache -s
+
+      - name: Check the binary
+        run: |
+          file src/bitFlowersd
+          otool -L src/bitFlowersd
+          if otool -L src/bitFlowersd | tail -n +2 | grep -v -E '^\s+(/usr/lib/|/System/)'; then
+            echo "bitFlowersd should only link libraries that ship with macOS"; exit 1
+          fi
+
+      - name: Smoke test
+        run: contrib/ci/smoke-test.sh src/bitFlowersd
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bitFlowersd-macos-${{ matrix.arch }}
+          path: src/bitFlowersd
+
+      - name: Build bitFlowers.app
+        if: matrix.gui
+        run: |
+          export CCACHE_DIR="$RUNNER_TEMP/ccache"
+          QT="$QTDIR"
+          # Link Boost, OpenSSL, miniupnpc and qrencode statically, so only Qt
+          # has to be bundled into the app (macdeployqt misses the libraries
+          # Homebrew's Boost loads from each other, and the app crashed at
+          # start). The linker prefers a .dylib over a .a in the same folder,
+          # so give it a folder with only the static libraries.
+          S="$RUNNER_TEMP/staticlibs"; mkdir -p "$S"
+          for f in boost openssl@3 miniupnpc qrencode; do
+            if [ -n "$DEPS" ]; then L="$DEPS/lib"; else L="$(brew --prefix $f)/lib"; fi
+            if ls "$L"/*.a > /dev/null 2>&1; then
+              ln -sf "$L"/*.a "$S"/
+            else
+              # no static library: use the shared one (a direct dependency,
+              # which macdeployqt bundles)
+              echo "$f has no static library, linking it dynamically"
+              ln -sf "$L"/*.dylib "$S"/
+            fi
+          done
+          ls "$S"
+          # (Intel: headers from the libraries built above, not Homebrew)
+          INC=()
+          [ -n "$DEPS" ] && INC=("BOOST_INCLUDE_PATH=$DEPS/include" "OPENSSL_INCLUDE_PATH=$DEPS/include" \
+                                 "MINIUPNPC_INCLUDE_PATH=$DEPS/include" "QRENCODE_INCLUDE_PATH=$DEPS/include")
+          "$QT/bin/qmake" USE_UPNP=1 USE_QRCODE=1 "MACOS_MIN=$MACOSX_DEPLOYMENT_TARGET" "CONFIG+=release" "CONFIG-=debug_and_release" \
+            "${INC[@]}" \
+            "QMAKE_CC=ccache clang" "QMAKE_CXX=ccache clang++" "QMAKE_LINK=clang++" \
+            "BOOST_LIB_PATH=$S" "OPENSSL_LIB_PATH=$S" "MINIUPNPC_LIB_PATH=$S" "QRENCODE_LIB_PATH=$S" \
+            "BDB_INCLUDE_PATH=$RUNNER_TEMP/bdb/include" "BDB_LIB_PATH=$RUNNER_TEMP/bdb/lib" bitFlowers-qt.pro
+          make -k -j"$(sysctl -n hw.ncpu)"
+          ccache -s
+
+      # Copy Qt and the other libraries into the app, sign it ad hoc (Apple
+      # Silicon refuses to run unsigned code) and pack it in a disk image
+      - name: Package bitFlowers.app
+        if: matrix.gui
+        run: |
+          QT="$QTDIR"
+          "$QT/bin/macdeployqt" bitFlowers.app -verbose=1
+          # Copy in the libraries macdeployqt misses, and sign the app
+          contrib/macdeploy/fix-bundle.sh bitFlowers.app
+          otool -L bitFlowers.app/Contents/MacOS/bitFlowers
+          if otool -L bitFlowers.app/Contents/MacOS/bitFlowers | tail -n +2 | grep -E 'boost|libssl|libcrypto|miniupnpc|libdb'; then
+            echo "bitFlowers should link these statically (listed above)"; exit 1
+          fi
+          # Every library in the app must only use system libraries or ones
+          # bundled in the app
+          BAD=0
+          while IFS= read -r f; do
+            # (skip the library's own install name, which otool -L also lists)
+            ID="$(otool -D "$f" | tail -n +2)"
+            if otool -L "$f" | tail -n +2 | grep -vF "${ID:-no-install-name}" | grep -E '/(opt|usr/local)/'; then echo "  ^ in $f"; BAD=1; fi
+          done < <(find bitFlowers.app -type f \( -name '*.dylib' -o -perm -u+x \) -exec sh -c 'file "$1" | grep -q Mach-O' _ {} \; -print)
+          [ "$BAD" = 0 ] || { echo "bitFlowers.app uses libraries outside the app (listed above)"; exit 1; }
+          # hdiutil on GitHub's macOS runners sometimes fails with "Resource busy": retry
+          for i in 1 2 3 4 5; do
+            hdiutil create -volname bitFlowers -srcfolder bitFlowers.app -ov -format UDZO "bitFlowers-macos-${{ matrix.arch }}.dmg" && break
+            [ "$i" = 5 ] && exit 1
+            echo "hdiutil failed, retrying in 15 s"; sleep 15
+          done
+
+      # Start the packaged app (the runner has a desktop session; the app only
+      # bundles the native platform plugin) and check it loads
+      - name: Start the wallet
+        if: matrix.gui
+        run: |
+          D="$RUNNER_TEMP/qtdata"; mkdir -p "$D"
+          printf 'connect=127.0.0.1:1\nlisten=0\ndnsseed=0\nupnp=0\n' > "$D/bitFlowers.conf"
+          # QT_DEBUG_PLUGINS explains any failure to load Qt's plugins
+          QT_DEBUG_PLUGINS=1 bitFlowers.app/Contents/MacOS/bitFlowers -datadir="$D" -min > qt.log 2>&1 &
+          PID=$!
+          for i in $(seq 1 90); do
+            grep -q "Done loading" "$D/debug.log" 2>/dev/null && break
+            sleep 1
+          done
+          kill $PID 2>/dev/null || true
+          if ! grep -q "Done loading" "$D/debug.log" 2>/dev/null; then
+            cat qt.log
+            otool -L bitFlowers.app/Contents/PlugIns/platforms/libqcocoa.dylib
+            otool -l bitFlowers.app/Contents/PlugIns/platforms/libqcocoa.dylib | grep -A2 LC_RPATH || true
+            otool -L bitFlowers.app/Contents/MacOS/bitFlowers | grep -i qt
+            ls bitFlowers.app/Contents/Frameworks
+          fi
+          tail -n 30 "$D/debug.log" || true
+          grep -q "Done loading" "$D/debug.log"
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.gui
+        with:
+          name: bitFlowers-macos-${{ matrix.arch }}
+          path: bitFlowers-macos-${{ matrix.arch }}.dmg
+
+  # A version tag (e.g. v3.0.0.0), or a run started by hand with a release
+  # tag, publishes the binaries as a GitHub release, each file in a .zip (zip
+  # keeps the executable bit, so nobody needs chmod). The 32-bit Windows wallet
+  # comes from build-win32.yml and is added to the same release.
+  release:
+    name: Publish release
+    # Publishes even when a macOS build didn't run: GitHub's Apple Silicon Macs
+    # are often short and cancel the job unstarted. Re-running the failed jobs
+    # of this run later adds the missing macOS zips to the same release.
+    if: >-
+      always() &&
+      (startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '') &&
+      needs.linux-daemon.result == 'success' && needs.linux-qt.result == 'success' &&
+      needs.windows.result == 'success' && needs.ubuntu1804.result == 'success'
+    needs: [ linux-daemon, linux-qt, windows, ubuntu1804, macos ]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      # for the release notes (doc/release-notes-<version>.md)
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Package the binaries
+        run: |
+          TAG="${{ inputs.release_tag || github.ref_name }}"
+          mkdir out
+          # Each file goes in its own .zip; zip keeps the Unix executable bits
+          z() { out="$PWD/out/$1"; shift; (cd "$1" && shift && zip -qry "$out" "$@"); }
+          chmod +x dist/bitFlowersd-linux-x86_64/bitFlowersd dist/bitFlowers-qt-linux-x86_64/bitFlowers-qt
+          z "bitFlowersd-$TAG-linux-x86_64.zip" dist/bitFlowersd-linux-x86_64 bitFlowersd
+          z "bitFlowers-qt-$TAG-linux-x86_64.zip" dist/bitFlowers-qt-linux-x86_64 bitFlowers-qt
+          chmod +x dist/bitFlowersd-ubuntu18.04-x86_64/bitFlowersd dist/bitFlowers-qt-ubuntu18.04-x86_64/bitFlowers-qt
+          z "bitFlowersd-$TAG-ubuntu18.04-x86_64.zip" dist/bitFlowersd-ubuntu18.04-x86_64 bitFlowersd
+          z "bitFlowers-qt-$TAG-ubuntu18.04-x86_64.zip" dist/bitFlowers-qt-ubuntu18.04-x86_64 bitFlowers-qt
+          z "bitFlowers-qt-$TAG-win64.zip" dist/bitFlowers-qt-windows-x86_64 bitFlowers-qt.exe
+          z "bitFlowersd-$TAG-win64.zip" dist/bitFlowersd-windows-x86_64 bitFlowersd.exe
+          for a in arm64 x86_64; do
+            if [ ! -f "dist/bitFlowersd-macos-$a/bitFlowersd" ] || [ ! -f "dist/bitFlowers-macos-$a/bitFlowers-macos-$a.dmg" ]; then
+              echo "::warning::no macOS $a build in this run; re-run the failed jobs to add it"; continue
+            fi
+            chmod +x "dist/bitFlowersd-macos-$a/bitFlowersd"
+            z "bitFlowersd-$TAG-macos-$a.zip" "dist/bitFlowersd-macos-$a" bitFlowersd
+            mv "dist/bitFlowers-macos-$a/bitFlowers-macos-$a.dmg" "dist/bitFlowers-macos-$a/bitFlowers-$TAG-macos-$a.dmg"
+            z "bitFlowers-$TAG-macos-$a.zip" "dist/bitFlowers-macos-$a" "bitFlowers-$TAG-macos-$a.dmg"
+          done
+          ls -l out
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.release_tag || github.ref_name }}"
+          # Either workflow (this or build-win32.yml) may get here first; the
+          # other one just uploads
+          NOTES="repo/doc/release-notes-${TAG#v}.md"
+          if [ -f "$NOTES" ]; then NOTEARGS=(--notes-file "$NOTES"); else NOTEARGS=(--generate-notes); fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "bitFlowers $TAG" --target "$GITHUB_SHA" "${NOTEARGS[@]}" \
+            || gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null
+          gh release upload "$TAG" out/* --repo "$GITHUB_REPOSITORY" --clobber

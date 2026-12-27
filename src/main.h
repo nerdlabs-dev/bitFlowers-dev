@@ -16,7 +16,9 @@
 
 
 #include <iostream>
+#include "blockmap.h"
 #include <list>
+#include <atomic>
 
 class CWallet;
 class CBlock;
@@ -34,8 +36,43 @@ static const int LAST_POW_BLOCK = 403800;
 
 static const unsigned int MAX_BLOCK_SIZE = 4000000;
 static const unsigned int MAX_BLOCK_SIZE_GEN = MAX_BLOCK_SIZE/2;
+/** Start a new blkNNNN.dat file once the current one reaches this size (25 MiB).
+ *  Existing larger files keep working; only where new blocks go changes. */
+static const unsigned int MAX_BLOCKFILE_SIZE = 25 * 1024 * 1024;
 static const unsigned int MAX_BLOCK_SIGOPS = MAX_BLOCK_SIZE/50;
-static const unsigned int MAX_ORPHAN_TRANSACTIONS = MAX_BLOCK_SIZE/100;
+// Orphan transactions are capped at 5000 bytes each, so this keeps the pool
+// under 5 MB (it was MAX_BLOCK_SIZE/100 = 10000, up to 50 MB)
+static const unsigned int MAX_ORPHAN_TRANSACTIONS = 1000;
+/** Default limit on memory used by orphan blocks, in MiB (-maxorphanblocksmib) */
+static const unsigned int DEFAULT_MAX_ORPHAN_BLOCKS_MIB = 40;
+/** Default number of blocks announced per getblocks request (-blockbatchsize) */
+static const int DEFAULT_BLOCK_BATCH_SIZE = 500;
+/** Seconds without a new block (while a peer is ahead of us) before sync asks again */
+static const int64_t SYNC_STALL_TIMEOUT = 60;
+/** Stall watchdog firings in a row (at the same height) before switching to another sync peer */
+static const int SYNC_STALLS_BEFORE_SWITCH = 2;
+/** Seconds the sync peer may go quiet after a batch before we ask for the next one ourselves */
+static const int64_t SYNC_CONTINUE_TIMEOUT = 5;
+/** Peers within this many blocks of the tallest peer all count as tall enough to sync from */
+static const int SYNC_HEIGHT_SLACK = 1000;
+/** Move off a sync peer that has run out of blocks when another peer is at least this far ahead */
+static const int SYNC_SWITCH_MARGIN = 100;
+/** Oldest wallet we prefer to download the block chain from (the sync node),
+ *  as major*10000 + minor*100 + revision: 3.0.0. Every bitFlowers 3.0 wallet
+ *  serves 500-block batches, so for now they all qualify. Raise
+ *  this after a release that old wallets should no longer be synced from. */
+static const int MIN_SYNC_PEER_VERSION = 30000;
+/** false: a sync falls back to older wallets when no preferred one is
+ *  connected. Set to true once MIN_SYNC_PEER_VERSION is raised and enough
+ *  users run the new wallet: then older wallets are never the sync node and
+ *  don't count when peers agree on the chain height. */
+static const bool STRICT_SYNC_PEER_VERSION = false;
+/** An announcement of at least this many blocks from the sync peer is a
+ *  download batch (the answer to getblocks), not news of a new block */
+static const unsigned int SYNC_PREFETCH_MIN_BATCH = 10;
+/** While we are this many blocks behind the height our peers agree on, we
+ *  don't hand out blocks (getblocks/getheaders), so our own download goes faster */
+static const int CATCHING_UP_BLOCKS = 144;
 static const unsigned int MAX_INV_SZ = 50000;
 static const int64_t MIN_TX_FEE =  10000;
 static const int64_t MIN_RELAY_TX_FEE = MIN_TX_FEE;
@@ -69,7 +106,7 @@ inline int64_t FutureDriftV2(int64_t nTime) {
 extern libzerocoin::Params* ZCParams;
 extern CScript COINBASE_FLAGS;
 extern CCriticalSection cs_main;
-extern std::map<uint256, CBlockIndex*> mapBlockIndex;
+extern BlockMap mapBlockIndex;
 extern std::set<std::pair<COutPoint, unsigned int> > setStakeSeen;
 extern CBlockIndex* pindexGenesisBlock;
 extern unsigned int nTargetSpacing;
@@ -78,6 +115,11 @@ extern unsigned int nStakeMaxAge;
 extern unsigned int nNodeLifespan;
 extern int nCoinbaseMaturity;
 extern int nBestHeight;
+// Copies of the tip's height and time that the GUI can read at any moment
+// without waiting for cs_main (block processing holds it almost all the time
+// while syncing)
+extern std::atomic<int> nBestHeightUI;
+extern std::atomic<int64_t> nBestTimeUI;
 extern uint256 nBestChainTrust;
 extern uint256 nBestInvalidTrust;
 extern uint256 hashBestChain;
@@ -115,12 +157,18 @@ void SyncWithWallets(const CTransaction& tx, const CBlock* pblock = NULL, bool f
 bool ProcessBlock(CNode* pfrom, CBlock* pblock);
 bool CheckDiskSpace(uint64_t nAdditionalBytes=0);
 FILE* OpenBlockFile(unsigned int nFile, unsigned int nBlockPos, const char* pszMode="rb");
+boost::filesystem::path GetBlockFileDir();
+boost::filesystem::path BlockFilePath(unsigned int nFile);
+/** Create the block file directory and move block files from older versions into it */
+bool MigrateBlockFiles(std::string& strError);
 FILE* AppendBlockFile(unsigned int& nFileRet);
 bool LoadBlockIndex(bool fAllowNew=true);
 void PrintBlockTree();
 CBlockIndex* FindBlockByHeight(int nHeight);
 bool ProcessMessages(CNode* pfrom);
 bool SendMessages(CNode* pto, bool fSendTrickle);
+/** Can we download the block chain from this peer? */
+bool CanSyncFrom(const CNode* pnode);
 bool LoadExternalBlockFile(FILE* fileIn);
 
 bool CheckProofOfWork(uint256 hash, unsigned int nBits);
@@ -1486,7 +1534,7 @@ public:
 
     explicit CBlockLocator(uint256 hashBlock)
     {
-        std::map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hashBlock);
+        BlockMap::iterator mi = mapBlockIndex.find(hashBlock);
         if (mi != mapBlockIndex.end())
             Set((*mi).second);
     }
@@ -1502,6 +1550,12 @@ public:
             READWRITE(nVersion);
         READWRITE(vHave);
     )
+
+    /** Put a block in front of the list: the first block the peer should look for */
+    void PushFront(const uint256& hashBlock)
+    {
+        vHave.insert(vHave.begin(), hashBlock);
+    }
 
     void SetNull()
     {
@@ -1537,7 +1591,7 @@ public:
         int nStep = 1;
         BOOST_FOREACH(const uint256& hash, vHave)
         {
-            std::map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hash);
+            BlockMap::iterator mi = mapBlockIndex.find(hash);
             if (mi != mapBlockIndex.end())
             {
                 CBlockIndex* pindex = (*mi).second;
@@ -1556,7 +1610,7 @@ public:
         // Find the first block the caller has in the main chain
         BOOST_FOREACH(const uint256& hash, vHave)
         {
-            std::map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hash);
+            BlockMap::iterator mi = mapBlockIndex.find(hash);
             if (mi != mapBlockIndex.end())
             {
                 CBlockIndex* pindex = (*mi).second;
@@ -1572,7 +1626,7 @@ public:
         // Find the first block the caller has in the main chain
         BOOST_FOREACH(const uint256& hash, vHave)
         {
-            std::map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hash);
+            BlockMap::iterator mi = mapBlockIndex.find(hash);
             if (mi != mapBlockIndex.end())
             {
                 CBlockIndex* pindex = (*mi).second;

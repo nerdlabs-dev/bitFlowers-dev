@@ -1,4 +1,7 @@
 #include "overviewpage.h"
+
+#include <algorithm>
+#include <QResizeEvent>
 #include "ui_overviewpage.h"
 
 #include "walletmodel.h"
@@ -121,6 +124,15 @@ void OverviewPage::handleTransactionClicked(const QModelIndex &index)
 {
     if(filter)
         emit transactionClicked(filter->mapToSource(index));
+}
+
+void OverviewPage::resizeEvent(QResizeEvent *event)
+{
+    QWidget::resizeEvent(event);
+    // The banner picture (790x205) fills the page's width, so let its height
+    // follow to keep its shape, up to 40% of the page
+    int nHeight = std::min(width() * 205 / 790, height() * 2 / 5);
+    ui->frame_5->setFixedHeight(std::max(201, nHeight));
 }
 
 OverviewPage::~OverviewPage()

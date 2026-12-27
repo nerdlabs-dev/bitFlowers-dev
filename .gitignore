@@ -227,3 +227,16 @@ Makefile.Debug
 Makefile.Release
 *.qm
 
+
+# compiler dependency files and generated Qt sources
+*.P
+*.d
+*.a
+/Makefile
+/qrc_*.cpp
+bitFlowersd
+bitFlowers-qt
+.qmake.stash
+src/leveldb/build_config.mk
+src/qt/locale/*.qm
+!src/leveldb*/Makefile

@@ -27,11 +27,18 @@
 #include "rpcconsole.h"
 #include "wallet.h"
 #include "blockbrowser.h"
+#include "stakereportdialog.h"
+#include "clientversion.h"
+#include "main.h"
+#include "net.h"
+
 
 #ifdef Q_OS_MAC
 #include "macdockiconhandler.h"
 #endif
 
+#include <QDebug>
+#include <QLocale>
 #include <QApplication>
 #include <QMainWindow>
 #include <QMenuBar>
@@ -57,8 +64,12 @@
 #include <QDragEnterEvent>
 #include <QFont>
 #include <QFontDatabase>
+
+#include <algorithm>
 #include <QUrl>
 #include <QStyle>
+#include <QSettings>
+
 #include <iostream>
 
 extern CWallet* pwalletMain;
@@ -76,10 +87,11 @@ BitcoinGUI::BitcoinGUI(QWidget *parent):
     aboutQtAction(0),
     trayIcon(0),
     notificator(0),
-    rpcConsole(0),
-    nWeight(0)
+    rpcConsole(0)
 {
-    setFixedSize(900, 600);
+    // The window can be resized (it used to be fixed at 900x600)
+    setMinimumSize(930, 690);
+    resize(980, 720);
     QFontDatabase::addApplicationFont(":/fonts/Bebas");
     setWindowTitle(tr("bitFlowers") + " Core " + tr("Wallet"));
 //    qApp->setStyleSheet("QMainWindow { background-image:url(:images/bkg);border:none; } #frame { } QToolBar QLabel { padding-top: 0px;padding-bottom: 0px;spacing: 10px;} QToolBar QLabel:item { padding-top: 0px;padding-bottom: 0px;spacing: 10px;} #spacer { background: transparent;border:none; } #toolbar2 { border:none;width:0px;height:0px;padding-top:0px;padding-bottom:0px; background-color: white; } #labelMiningIcon { padding-left:0px;font-family:Century Gothic;width:100%;font-size:10px;text-align:center;color:black; } QMenu { background-color: qlineargradient(spread:pad, x1:0.511, y1:1, x2:0.482909, y2:0, stop:0 rgba(232,232,232), stop:1 rgba(232,232,232)); color: black; padding-bottom:10px; } QMenu::item { color: black; background: transparent; } QMenu::item:selected { background-color:qlineargradient(x1: 0, y1: 0, x2: 0.5, y2: 0.5,stop: 0 rgba(99,99,99,45), stop: 1 rgba(99,99,99,45)); } QMenuBar { background-color: white; color: white; padding-left:10px; } QMenuBar::item { font-size:12px;padding-bottom:3px;padding-top:3px;padding-left:0px;padding-right:15px;color: black; background-color: white; } QMenuBar::item:selected { background-color:qlineargradient(x1: 0, y1: 0, x2: 0.5, y2: 0.5,stop: 0 rgba(99,99,99,45), stop: 1 rgba(99,99,99,45)); }");
@@ -110,6 +122,7 @@ BitcoinGUI::BitcoinGUI(QWidget *parent):
     // Create tabs
     overviewPage = new OverviewPage();
     blockBrowser = new BlockBrowser(this);
+    stakeReportDialog = new StakeReportDialog(this);
 
     transactionsPage = new QWidget(this);
     QVBoxLayout *vbox = new QVBoxLayout();
@@ -134,18 +147,37 @@ BitcoinGUI::BitcoinGUI(QWidget *parent):
     centralWidget->addWidget(blockBrowser);
     setCentralWidget(centralWidget);
 
-    // Create status bar
-    statusBar();
-    statusBar()->setStyleSheet("QStatusBar { background: white; spacing: 0px; width: 900px; }");
-
+    // Create status bar: a row with the sync text on the left and the status
+    // icons on the right, and under it the sync progress bar across the
+    // whole window (shown while blocks are downloading)
+    statusBar()->setSizeGripEnabled(false);
+    statusBar()->setStyleSheet("QStatusBar { background: white; } QStatusBar::item { border: none; }");
+    QWidget *statusArea = new QWidget();
+    statusArea->setObjectName("statusArea");
+    QVBoxLayout *statusLayout = new QVBoxLayout(statusArea);
+    statusLayout->setContentsMargins(10, 0, 10, 4);
+    statusLayout->setSpacing(4);
+    QHBoxLayout *statusRow = new QHBoxLayout();
+    statusRow->setSpacing(10);
+    statusLayout->addLayout(statusRow);
 
     // Status bar notification icons
+    QFrame *frameBlocks = new QFrame();
+    frameBlocks->setContentsMargins(0,0,0,0);
+    frameBlocks->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+    QHBoxLayout *frameBlocksLayout = new QHBoxLayout(frameBlocks);
+    frameBlocksLayout->setContentsMargins(0,0,0,0);
+    frameBlocksLayout->setSpacing(8);
     labelEncryptionIcon = new QLabel();
 	labelStakingIcon = new QLabel();
     labelConnectionsIcon = new QLabel();
     labelBlocksIcon = new QLabel();
+    frameBlocksLayout->addWidget(labelEncryptionIcon);
+    frameBlocksLayout->addWidget(labelStakingIcon);
+    frameBlocksLayout->addWidget(labelConnectionsIcon);
+    frameBlocksLayout->addWidget(labelBlocksIcon);
 
-	if (GetBoolArg("-staking", true))
+    if (GetBoolArg("-staking", true))
     {
         QTimer *timerStakingIcon = new QTimer(labelStakingIcon);
         connect(timerStakingIcon, SIGNAL(timeout()), this, SLOT(updateStakingIcon()));
@@ -153,39 +185,29 @@ BitcoinGUI::BitcoinGUI(QWidget *parent):
         updateStakingIcon();
     }
 
-    // Progress bar and label for blocks download
+    // Progress bar and label for blocks download (the text goes in the label
+    // above the bar)
     progressBarLabel = new QLabel();
-    progressBar = new QProgressBar();
-/*
-    toolbar2 = addToolBar(tr("Tabs toolbar"));
-    addToolBar(Qt::BottomToolBarArea,toolbar2);
-    toolbar2->setOrientation(Qt::Horizontal);
-    toolbar2->setMovable( false );
-    toolbar2->setObjectName("toolbar2");
-    toolbar2->setFixedWidth(900);
-    toolbar2->setIconSize(QSize(42,42));
-*/
-
-//    toolbar2->addWidget(labelEncryptionIcon);
-//    toolbar2->addWidget(labelStakingIcon);
-//    toolbar2->addWidget(labelConnectionsIcon);
-//    toolbar2->addWidget(labelBlocksIcon);
-
-//    toolbar2->addWidget(progressBarLabel);
-//    toolbar2->addWidget(progressBar);
+    progressBarLabel->setObjectName("progressBarLabel");
     progressBarLabel->setVisible(false);
+    progressBar = new QProgressBar();
+    progressBar->setTextVisible(false);
+    progressBar->setFixedHeight(14);
     progressBar->setVisible(false);
 
-    statusBar()->addWidget(labelEncryptionIcon);
-    statusBar()->addWidget(labelStakingIcon);
-    statusBar()->addWidget(labelConnectionsIcon);
-    statusBar()->addWidget(labelBlocksIcon);
+    statusRow->addWidget(progressBarLabel);
+    statusRow->addStretch();
+    statusRow->addWidget(frameBlocks);
+    statusLayout->addWidget(progressBar);
+    statusBar()->addWidget(statusArea, 1);
 
-    statusBar()->addWidget(progressBarLabel);
-    statusBar()->addWidget(progressBar);
-    statusBar()->setSizeGripEnabled(false);
-
-    //toolbar2->setStyleSheet("#toolbar2 QToolButton { background: transparent;border:none;padding:2px;margin:10px;height:54px;width:42px; }");
+    // Time-left estimate while syncing. Each tick reads the lock-free copy of
+    // our height and briefly looks at the peer list; it never waits on block
+    // processing.
+    syncTargetHeight = -1;
+    syncEstimateTimer = new QTimer(this);
+    connect(syncEstimateTimer, SIGNAL(timeout()), this, SLOT(updateSyncEstimate()));
+    syncEstimateTimer->start(SYNC_ESTIMATE_DELAY);
 
     syncIconMovie = new QMovie(":/movies/bees", "gif", this);
     syncedIconMovie = new QMovie(":/movies/sun", "gif", this);
@@ -209,10 +231,17 @@ BitcoinGUI::BitcoinGUI(QWidget *parent):
     connect(receiveCoinsPage, SIGNAL(signMessage(QString)), this, SLOT(gotoSignMessageTab(QString)));
 
     gotoOverviewPage();
+
+    // Open at the size and place the window had when it was last closed
+    QSettings settings;
+    restoreGeometry(settings.value("MainWindowGeometry").toByteArray());
 }
 
 BitcoinGUI::~BitcoinGUI()
 {
+    QSettings settings;
+    settings.setValue("MainWindowGeometry", saveGeometry());
+
     if(trayIcon) // Hide tray icon, as deleting will let it linger until quit (on Ubuntu)
         trayIcon->hide();
 #ifdef Q_OS_MAC
@@ -259,6 +288,10 @@ void BitcoinGUI::createActions()
     blockAction->setShortcut(QKeySequence(Qt::ALT + Qt::Key_6));
     blockAction->setCheckable(true);
     tabGroup->addAction(blockAction);
+
+    stakeReportAction = new QAction(QIcon(":/icons/staking_on"), tr("&Stake Report"), this);
+    stakeReportAction->setToolTip(tr("Show what this wallet has earned from staking"));
+    connect(stakeReportAction, SIGNAL(triggered()), this, SLOT(stakeReportClicked()));
 
 	connect(blockAction, SIGNAL(triggered()), this, SLOT(gotoBlockBrowser()));
     connect(overviewAction, SIGNAL(triggered()), this, SLOT(showNormalIfMinimized()));
@@ -346,6 +379,9 @@ void BitcoinGUI::createMenuBar()
     settings->addSeparator();
     settings->addAction(optionsAction);
 
+    QMenu *information = appMenuBar->addMenu(tr("&Information"));
+    information->addAction(stakeReportAction);
+
     QMenu *help = appMenuBar->addMenu(tr("&Help"));
     help->addAction(openRPCConsoleAction);
     help->addSeparator();
@@ -404,6 +440,9 @@ void BitcoinGUI::setClientModel(ClientModel *clientModel)
 
         setNumBlocks(clientModel->getNumBlocks(), clientModel->getNumBlocksOfPeers());
         connect(clientModel, SIGNAL(numBlocksChanged(int,int)), this, SLOT(setNumBlocks(int,int)));
+        // (The staking icon isn't refreshed on every block count change: that
+        // works out the stake weight, which locks the core, up to 10 times a
+        // second. Its own 30-second timer keeps it current.)
 
         // Report errors from network/worker thread
         connect(clientModel, SIGNAL(error(QString,QString,bool)), this, SLOT(error(QString,QString,bool)));
@@ -431,6 +470,7 @@ void BitcoinGUI::setWalletModel(WalletModel *walletModel)
         sendCoinsPage->setModel(walletModel);
         signVerifyMessageDialog->setModel(walletModel);
 		blockBrowser->setModel(clientModel);
+        stakeReportDialog->setModel(walletModel);
         setEncryptionStatus(walletModel->getEncryptionStatus());
         connect(walletModel, SIGNAL(encryptionStatusChanged(int)), this, SLOT(setEncryptionStatus(int)));
 
@@ -537,23 +577,28 @@ void BitcoinGUI::setNumBlocks(int count, int nTotalBlocks)
     QString strStatusBarWarnings = clientModel->getStatusBarWarnings();
     QString tooltip;
 
-    if(count < nTotalBlocks)
+    // While catching up the bar runs up to the tallest peer's height (or the
+    // checkpoints' estimate, if that's higher) and the text says about how
+    // long is left, from the download speed of the last few minutes
+    int nTarget = std::max(nTotalBlocks, syncTargetHeight);
+    if(count < nTarget)
     {
-        int nRemainingBlocks = nTotalBlocks - count;
-        float nPercentageDone = count / (nTotalBlocks * 0.01f);
+        float nPercentageDone = count / (nTarget * 0.01f);
 
         if (strStatusBarWarnings.isEmpty())
         {
-            progressBarLabel->setText(tr("       Synchronizing with network...       "));
+            progressBarLabel->setText(tr("Synchronizing with network...") + "   " +
+                                      (syncEstimateText.isEmpty() ? tr("estimating time left...") : syncEstimateText));
             progressBarLabel->setVisible(true);
-            progressBar->setFormat(tr("~%n block(s) remaining", "", nRemainingBlocks));
-            progressBar->setMaximum(nTotalBlocks);
+            progressBar->setMaximum(nTarget);
             progressBar->setValue(count);
             progressBar->setVisible(true);
             progressBar->setStyleSheet("QProgressBar { background-color: grey; border: 0px solid grey; border-radius: 0px; padding: 0px; text-align: center; color: white; width: 588px; margin-right: 5px; } QProgressBar::chunk { background: QLinearGradient(x1: 0, y1: 0, x2: 1, y2: 0, stop: 0 #3ddc97, stop: 1 #031d44); border-radius: 0px; margin: 0px; }");
         }
 
-        tooltip = tr("Downloaded %1 of %2 blocks of transaction history (%3% done).").arg(count).arg(nTotalBlocks).arg(nPercentageDone, 0, 'f', 2);
+        tooltip = tr("Downloaded %1 of %2 blocks of transaction history (%3% done).").arg(count).arg(nTarget).arg(nPercentageDone, 0, 'f', 2);
+        if (!syncRateText.isEmpty())
+            tooltip += QString("<br>") + syncRateText;
     }
     else
     {
@@ -628,6 +673,183 @@ void BitcoinGUI::setNumBlocks(int count, int nTotalBlocks)
     labelBlocksIcon->setToolTip(tooltip);
     progressBarLabel->setToolTip(tooltip);
     progressBar->setToolTip(tooltip);
+
+}
+
+
+
+// A duration, rounded to what's useful for a rough estimate (one minute or more)
+static QString FormatTimeLeft(qint64 nSecs)
+{
+    if (nSecs < 60 * 60)
+        return QObject::tr("%n min", "", (int)((nSecs + 30) / 60));
+    if (nSecs < 48 * 60 * 60)
+    {
+        int nMins = (int)((nSecs + 30) / 60);
+        return QObject::tr("%1 h %2 min").arg(nMins / 60).arg(nMins % 60);
+    }
+    int nHours = (int)((nSecs + 1800) / 3600);
+    return QObject::tr("%1 days %2 h").arg(nHours / 24).arg(nHours % 24);
+}
+
+// Blocks per second, with one decimal below 10
+static QString FormatBlockRate(double dRate)
+{
+    return QString::number(dRate, 'f', dRate < 10 ? 1 : 0);
+}
+
+void BitcoinGUI::updateSyncEstimate()
+{
+    int nHeight = nBestHeightUI;
+    qint64 nNowMs = GetTimeMillis();
+    int nPeerHeight = GetAgreedPeerHeight();   // a lone peer on a taller fork doesn't count
+
+    // Only while catching up: a peer is ahead of us and our newest block is
+    // more than 90 minutes old (as for the sync icon)
+    if (nHeight < 0 || nPeerHeight <= nHeight || nBestTimeUI >= GetTime() - 90 * 60)
+    {
+        bool fWasShowing = syncTargetHeight != -1;
+        syncSamples.clear();
+        syncEstimateText.clear();
+        syncRateText.clear();
+        syncTargetHeight = -1;
+        if (fWasShowing && clientModel)
+            setNumBlocks(clientModel->getNumBlocks(), clientModel->getNumBlocksOfPeers());
+        return;
+    }
+    syncTargetHeight = nPeerHeight;
+
+    // Average the download rate over the last few minutes so short stalls or
+    // bursts don't make the estimate jump around
+    syncSamples.push_back(std::make_pair(nNowMs, nHeight));
+    while (syncSamples.size() > 1 && nNowMs - syncSamples.front().first > SYNC_ESTIMATE_WINDOW_MS)
+        syncSamples.pop_front();
+
+    qint64 nSpanMs = syncSamples.back().first - syncSamples.front().first;
+    int nGained = syncSamples.back().second - syncSamples.front().second;
+    int nLeft = syncTargetHeight - nHeight;
+
+    // Blocks per second: "now" is the last SYNC_RATE_NOW_MS, the average is
+    // the whole window the time-left estimate uses
+    double dRate = nSpanMs > 0 ? nGained * 1000.0 / nSpanMs : 0;
+    double dRateNow = -1;
+    for (std::deque<std::pair<qint64, int> >::const_reverse_iterator it = syncSamples.rbegin(); it != syncSamples.rend(); ++it)
+    {
+        qint64 nMs = nNowMs - it->first;
+        if (nMs > 0 && (nMs >= SYNC_RATE_NOW_MS || it + 1 == syncSamples.rend()))
+        {
+            dRateNow = (nHeight - it->second) * 1000.0 / nMs;
+            break;
+        }
+    }
+    QString strSpeed;
+    if (dRateNow < 0)
+        strSpeed = tr("Blocks per second: measuring...");
+    else if (nSpanMs < 30 * 1000)
+        strSpeed = tr("Blocks per second: %1").arg(FormatBlockRate(dRateNow));
+    else
+        strSpeed = tr("Blocks per second: %1 now, %2 average over the last %3")
+                   .arg(FormatBlockRate(dRateNow)).arg(FormatBlockRate(dRate)).arg(FormatTimeLeft(nSpanMs / 1000));
+    QString strToGo = (nLeft == 1 ? tr("1 block to go (highest peer: %1).") : tr("%1 blocks to go (highest peer: %2).").arg(nLeft))
+                      .arg(syncTargetHeight);
+
+    if (nSpanMs < 30 * 1000)
+        syncEstimateText = tr("estimating time left...");
+    else if (nGained <= 0)
+        syncEstimateText = tr("waiting for blocks...");
+    else
+    {
+        qint64 nSecsLeft = (qint64)(nLeft / dRate);
+        syncEstimateText = nSecsLeft < 60 ? tr("less than a minute left")
+                                          : tr("about %1 left").arg(FormatTimeLeft(nSecsLeft));
+    }
+    // Speed on the bar itself, in blocks a minute: the average once there is
+    // one (steadier), the current speed before that
+    double dPerMin = (nSpanMs >= 30 * 1000 ? dRate : dRateNow) * 60;
+    if (dPerMin >= 0 && !(nSpanMs >= 30 * 1000 && nGained <= 0))
+        syncEstimateText += QString("   ") + QChar(0x00B7) + QString("   ") + tr("%1 blocks/min").arg(QLocale().toString((qlonglong)(dPerMin + 0.5)));
+    syncRateText = strSpeed + QString("<br>") + strToGo;
+
+    if (clientModel)
+        setNumBlocks(clientModel->getNumBlocks(), clientModel->getNumBlocksOfPeers());
+}
+
+void BitcoinGUI::updateStakingIcon()
+{
+    // While downloading the chain we don't stake, so don't work out the stake
+    // weight either (it goes through every coin in the wallet with the core
+    // locked)
+    if (vNodes.empty() || IsInitialBlockDownload() || fCatchingUp)
+    {
+        labelStakingIcon->setPixmap(QIcon(":/icons/staking_off").pixmap(28,54));
+        labelStakingIcon->setToolTip(vNodes.empty() ? tr("Not staking because wallet is offline")
+                                                    : tr("Not staking because wallet is syncing"));
+        return;
+    }
+
+    uint64_t nMinWeight = 0, nMaxWeight = 0, nWeight = 0;
+    if (pwalletMain)
+    {
+        // Never make the window wait on the core: if it's busy, try again on
+        // the next tick
+        TRY_LOCK(cs_main, lockMain);
+        if (!lockMain)
+            return;
+        TRY_LOCK(pwalletMain->cs_wallet, lockWallet);
+        if (!lockWallet)
+            return;
+        pwalletMain->GetStakeWeight(*pwalletMain, nMinWeight, nMaxWeight, nWeight);
+    }
+
+    if (nLastCoinStakeSearchInterval && nWeight)
+    {
+        uint64_t nNetworkWeight = GetPoSKernelPS();
+        unsigned nEstimateTime = nTargetSpacing * nNetworkWeight / nWeight;
+
+        QString text;
+        if (nEstimateTime < 60)
+        {
+            text = tr("%n second(s)", "", nEstimateTime);
+        }
+        else if (nEstimateTime < 60*60)
+        {
+            text = tr("%n minute(s)", "", nEstimateTime/60);
+        }
+        else if (nEstimateTime < 24*60*60)
+        {
+            text = tr("%n hour(s)", "", nEstimateTime/(60*60));
+        }
+        else
+        {
+            text = tr("%n day(s)", "", nEstimateTime/(60*60*24));
+        }
+
+        labelStakingIcon->setMovie(stakingIconMovie);
+        stakingIconMovie->start();
+        labelStakingIcon->setToolTip(tr("Staking.<br>Your weight is %1<br>Network weight is %2<br>Expected time to earn reward is %3").arg(nWeight).arg(nNetworkWeight).arg(text));
+    }
+    else
+    {
+        labelStakingIcon->setPixmap(QIcon(":/icons/staking_off").pixmap(28,54));
+        if (pwalletMain && pwalletMain->IsLocked())
+            labelStakingIcon->setToolTip(tr("Not staking because wallet is locked"));
+        else if (vNodes.empty())
+            labelStakingIcon->setToolTip(tr("Not staking because wallet is offline"));
+        else if (IsInitialBlockDownload())
+            labelStakingIcon->setToolTip(tr("Not staking because wallet is syncing"));
+        else if (!nWeight)
+            labelStakingIcon->setToolTip(tr("Not staking because you don't have mature coins"));
+        else
+            labelStakingIcon->setToolTip(tr("Not staking"));
+    }
+}
+
+void BitcoinGUI::stakeReportClicked()
+{
+    // One window, kept for the session; it refreshes itself while open
+    stakeReportDialog->show();
+    stakeReportDialog->raise();
+    stakeReportDialog->activateWindow();
 }
 
 void BitcoinGUI::error(const QString &title, const QString &message, bool modal)
@@ -954,66 +1176,3 @@ void BitcoinGUI::toggleHidden()
     showNormalIfMinimized(true);
 }
 
-void BitcoinGUI::updateWeight()
-{
-    if (!pwalletMain)
-        return;
-
-    TRY_LOCK(cs_main, lockMain);
-    if (!lockMain)
-        return;
-
-    TRY_LOCK(pwalletMain->cs_wallet, lockWallet);
-    if (!lockWallet)
-        return;
-
-    uint64_t nMinWeight = 0, nMaxWeight = 0;
-    pwalletMain->GetStakeWeight(*pwalletMain, nMinWeight, nMaxWeight, nWeight);
-}
-
-void BitcoinGUI::updateStakingIcon()
-{
-    updateWeight();
-
-    if (nLastCoinStakeSearchInterval && nWeight)
-    {
-        uint64_t nNetworkWeight = GetPoSKernelPS();
-        unsigned nEstimateTime = nTargetSpacing * nNetworkWeight / nWeight;
-
-        QString text;
-        if (nEstimateTime < 60)
-        {
-            text = tr("%n second(s)", "", nEstimateTime);
-        }
-        else if (nEstimateTime < 60*60)
-        {
-            text = tr("%n minute(s)", "", nEstimateTime/60);
-        }
-        else if (nEstimateTime < 24*60*60)
-        {
-            text = tr("%n hour(s)", "", nEstimateTime/(60*60));
-        }
-        else
-        {
-            text = tr("%n day(s)", "", nEstimateTime/(60*60*24));
-        }
-
-        labelStakingIcon->setMovie(stakingIconMovie);
-        stakingIconMovie->start();
-        labelStakingIcon->setToolTip(tr("Staking.<br>Your weight is %1<br>Network weight is %2<br>Expected time to earn reward is %3").arg(nWeight).arg(nNetworkWeight).arg(text));
-    }
-    else
-    {
-        labelStakingIcon->setPixmap(QIcon(":/icons/staking_off").pixmap(28,54));
-        if (pwalletMain && pwalletMain->IsLocked())
-            labelStakingIcon->setToolTip(tr("Not staking because wallet is locked"));
-        else if (vNodes.empty())
-            labelStakingIcon->setToolTip(tr("Not staking because wallet is offline"));
-        else if (IsInitialBlockDownload())
-            labelStakingIcon->setToolTip(tr("Not staking because wallet is syncing"));
-        else if (!nWeight)
-            labelStakingIcon->setToolTip(tr("Not staking because you don't have mature coins"));
-        else
-            labelStakingIcon->setToolTip(tr("Not staking"));
-    }
-}

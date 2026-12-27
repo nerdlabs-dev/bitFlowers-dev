@@ -8,11 +8,15 @@
 
 #include <stdint.h>
 
+#include <deque>
+#include <utility>
+
 class TransactionTableModel;
 class ClientModel;
 class WalletModel;
 class TransactionView;
 class OverviewPage;
+class StakeReportDialog;
 class AddressBookPage;
 class SendCoinsDialog;
 class SignVerifyMessageDialog;
@@ -27,7 +31,9 @@ class QTableView;
 class QAbstractItemModel;
 class QModelIndex;
 class QProgressBar;
+class QToolBar;
 class QStackedWidget;
+class QTimer;
 class QUrl;
 QT_END_NAMESPACE
 
@@ -65,6 +71,7 @@ private:
     QStackedWidget *centralWidget;
 
     OverviewPage *overviewPage;
+    StakeReportDialog *stakeReportDialog;
     QWidget *transactionsPage;
     AddressBookPage *addressBookPage;
     AddressBookPage *receiveCoinsPage;
@@ -101,6 +108,7 @@ private:
     QAction *aboutQtAction;
     QAction *openRPCConsoleAction;
 	QAction *blockAction;
+    QAction *stakeReportAction;
 
     QSystemTrayIcon *trayIcon;
     Notificator *notificator;
@@ -112,7 +120,13 @@ private:
     QMovie *syncedIconMovie;
     QMovie *stakingIconMovie;
 
-    uint64_t nWeight;
+    /** Time-left estimate while syncing: (ms timestamp, height) samples from
+        the last few minutes, the tallest peer's height and the texts shown */
+    QTimer *syncEstimateTimer;
+    std::deque<std::pair<qint64, int> > syncSamples;
+    int syncTargetHeight;
+    QString syncEstimateText;
+    QString syncRateText;
 
     /** Create the main UI actions. */
     void createActions();
@@ -148,6 +162,8 @@ public slots:
     void handleURI(QString strURI);
 
 private slots:
+    /** Recompute the sync time-left estimate (every few seconds, cheap) */
+    void updateSyncEstimate();
     /** Switch to overview (home) page */
     void gotoOverviewPage();
     /** Switch to history (transactions) page */
@@ -197,7 +213,8 @@ private slots:
     /** simply calls showNormalIfMinimized(true) for use in SLOT() macro */
     void toggleHidden();
 
-    void updateWeight();
+    /** Show the stake report window */
+    void stakeReportClicked();
     void updateStakingIcon();
 };
 

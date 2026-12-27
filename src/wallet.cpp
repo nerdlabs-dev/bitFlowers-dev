@@ -15,6 +15,10 @@
 
 using namespace std;
 
+// Send change back to the address it came from rather than a new key,
+// so a wallet backup always covers change. Turn off with -returnchange=0.
+bool fReturnChangeToSource = true;
+
 unsigned int nStakeSplitAge = 1 * 24 * 60 * 60;
 int64_t nStakeCombineThreshold = 1000 * COIN;
 
@@ -674,8 +678,31 @@ void CWalletTx::GetAmounts(list<pair<CTxDestination, int64_t> >& listReceived,
     {
         int64_t nValueOut = GetValueOut();
         nFee = nDebit - (nValueOut + GetBurnedValue());
-        printf("OutValue: %" PRId64 ", fee: %" PRId64 ", burned: %" PRId64 "\n",
-               nValueOut, nFee, GetBurnedValue());
+    }
+
+    // Change goes back to the address it came from (-returnchange), which is
+    // usually in the address book, so IsChange() doesn't recognise it. When a
+    // payment goes to someone else, an output of ours that returns to an
+    // address the payment was spent from is change, not a payment to ourselves.
+    set<CTxDestination> setFrom;
+    if (nDebit > 0 && !IsCoinStake())
+    {
+        bool fPaysOthers = false;
+        BOOST_FOREACH(const CTxOut& txout, vout)
+            if (!txout.scriptPubKey.empty() && !pwallet->IsMine(txout))
+                fPaysOthers = true;
+        if (fPaysOthers)
+        {
+            LOCK(pwallet->cs_wallet);
+            BOOST_FOREACH(const CTxIn& txin, vin)
+            {
+                map<uint256, CWalletTx>::const_iterator mi = pwallet->mapWallet.find(txin.prevout.hash);
+                CTxDestination from;
+                if (mi != pwallet->mapWallet.end() && txin.prevout.n < mi->second.vout.size() &&
+                    ExtractDestination(mi->second.vout[txin.prevout.n].scriptPubKey, from))
+                    setFrom.insert(from);
+            }
+        }
     }
 
     // Sent/received.
@@ -695,6 +722,9 @@ void CWalletTx::GetAmounts(list<pair<CTxDestination, int64_t> >& listReceived,
             if (pwallet->IsChange(txout))
                 continue;
             fIsMine = pwallet->IsMine(txout);
+            CTxDestination to;
+            if (fIsMine && !setFrom.empty() && ExtractDestination(txout.scriptPubKey, to) && setFrom.count(to))
+                continue;
         }
         else if (!(fIsMine = pwallet->IsMine(txout)))
             continue;
@@ -1187,7 +1217,10 @@ bool CWallet::SelectCoinsMinConf(int64_t nTargetValue, unsigned int nSpendTime, 
     vector<pair<int64_t, pair<const CWalletTx*,unsigned int> > > vValue;
     int64_t nTotalLower = 0;
 
-    random_shuffle(vCoins.begin(), vCoins.end(), GetRandInt);
+    // Shuffle the candidate coins (std::random_shuffle was removed in C++17;
+    // this is the same Fisher-Yates shuffle driven by the same RNG)
+    for (int i = (int)vCoins.size() - 1; i > 0; --i)
+        std::swap(vCoins[i], vCoins[GetRandInt(i + 1)]);
 
     BOOST_FOREACH(COutput output, vCoins)
     {
@@ -1430,11 +1463,26 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, 
                     // change transaction isn't always pay-to-bitcoin-address
                     CScript scriptChange;
 
+                    // The address of the first coin being spent, for change
+                    // back to its source
+                    CTxDestination utxoAddress = CNoDestination();
+                    if (!setCoins.empty())
+                    {
+                        const PAIRTYPE(const CWalletTx*, unsigned int)& firstCoin = *setCoins.begin();
+                        ExtractDestination(firstCoin.first->vout[firstCoin.second].scriptPubKey, utxoAddress);
+                    }
+                    bool fToSource = fReturnChangeToSource || (coinControl && coinControl->fReturnChange);
+
                     // coin control: send change to custom address
 					if (coinControl && coinControl->fReturnChange == true)
 						scriptChange.SetDestination(utxoAddress);
                     else if (coinControl && !boost::get<CNoDestination>(&coinControl->destChange))
                         scriptChange.SetDestination(coinControl->destChange);
+                    // Send change back to the address it came from, so wallet
+                    // backups always hold the key for change (-returnchange=0 to disable)
+                    else if (fToSource && !boost::get<CNoDestination>(&utxoAddress) &&
+                             ::IsMine(*this, utxoAddress))
+                        scriptChange.SetDestination(utxoAddress);
 
                     // no coin control: send change to newly generated address
                     else
@@ -1448,7 +1496,10 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, 
 
                         // Reserve a new key pair from key pool
                         CPubKey vchPubKey;
-                        assert(reservekey.GetReservedKey(vchPubKey)); // should never fail, as we just unlocked
+                        // (Was an assert(): a build with asserts turned off would
+                        // skip getting the key and send change to an empty key.)
+                        if (!reservekey.GetReservedKey(vchPubKey) || !vchPubKey.IsValid())
+                            return false;   // no key for change: don't send at all
 
                         scriptChange.SetDestination(vchPubKey.GetID());
                     }
@@ -2013,7 +2064,7 @@ bool CWallet::NewKeyPool()
         if (IsLocked())
             return false;
 
-        int64_t nKeys = max(GetArg("-keypool", 100), (int64_t)0);
+        int64_t nKeys = max(GetArg("-keypool", 1000), (int64_t)0);
         for (int i = 0; i < nKeys; i++)
         {
             int64_t nIndex = i+1;
@@ -2040,7 +2091,7 @@ bool CWallet::TopUpKeyPool(unsigned int nSize)
         if (nSize > 0)
             nTargetSize = nSize;
         else
-            nTargetSize = max(GetArg("-keypool", 100), (int64_t)0);
+            nTargetSize = max(GetArg("-keypool", 1000), (int64_t)0);
 
         while (setKeyPool.size() < (nTargetSize + 1))
         {
@@ -2448,7 +2499,7 @@ void CWallet::GetKeyBirthTimes(std::map<CKeyID, int64_t> &mapKeyBirth) const {
     for (std::map<uint256, CWalletTx>::const_iterator it = mapWallet.begin(); it != mapWallet.end(); it++) {
         // iterate over all wallet transactions...
         const CWalletTx &wtx = (*it).second;
-        std::map<uint256, CBlockIndex*>::const_iterator blit = mapBlockIndex.find(wtx.hashBlock);
+        BlockMap::const_iterator blit = mapBlockIndex.find(wtx.hashBlock);
         if (blit != mapBlockIndex.end() && blit->second->IsInMainChain()) {
             // ... which are already in a block
             int nHeight = blit->second->nHeight;

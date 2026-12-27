@@ -3,7 +3,6 @@
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-#include "irc.h"
 #include "db.h"
 #include "net.h"
 #include "init.h"
@@ -14,6 +13,19 @@
 #ifdef WIN32
 #include <string.h>
 #endif
+
+#include <algorithm>
+#include <functional>
+#include <limits>
+
+#include <boost/thread.hpp>
+#include <boost/bind/bind.hpp>
+#include <boost/thread/condition_variable.hpp>
+#include <boost/thread/mutex.hpp>
+#include <boost/chrono/duration.hpp>
+
+// Defined further down, next to the message handler it wakes
+static void WakeMessageHandler();
 
 #ifdef USE_UPNP
 #include <miniupnpc/miniwget.h>
@@ -27,6 +39,8 @@ using namespace boost;
 
 static const int MAX_OUTBOUND_CONNECTIONS = 50;
 bool nDisableStaking = false;
+// Most inbound connections accepted from one IP address (local ones excepted)
+static const int MAX_INBOUND_PER_IP = 2;
 
 void ThreadMessageHandler2(void* parg);
 void ThreadSocketHandler2(void* parg);
@@ -36,7 +50,6 @@ void ThreadOpenAddedConnections2(void* parg);
 void ThreadMapPort2(void* parg);
 #endif
 void ThreadDNSAddressSeed2(void* parg);
-bool OpenNetworkConnection(const CAddress& addrConnect, CSemaphoreGrant *grantOutbound = NULL, const char *strDest = NULL, bool fOneShot = false);
 
 
 struct LocalServiceInfo {
@@ -69,6 +82,11 @@ deque<pair<int64_t, CInv> > vRelayExpiration;
 CCriticalSection cs_mapRelay;
 map<CInv, int64_t> mapAlreadyAskedFor;
 
+// The peer we're downloading the block chain from (NULL if none). Only one
+// peer is asked for the chain at a time; others still announce new blocks.
+// Changed only while holding cs_vNodes.
+static CNode* pnodeSync = NULL;
+
 static deque<string> vOneShots;
 CCriticalSection cs_vOneShots;
 
@@ -95,6 +113,7 @@ void CNode::PushGetBlocks(CBlockIndex* pindexBegin, uint256 hashEnd)
         return;
     pindexLastGetBlocksBegin = pindexBegin;
     hashLastGetBlocksEnd = hashEnd;
+    nLastGetBlocksTime = GetTime();
 
     PushMessage("getblocks", CBlockLocator(pindexBegin), hashEnd);
 }
@@ -301,128 +320,90 @@ bool IsReachable(const CNetAddr& addr)
     return vfReachable[net] && !vfLimited[net];
 }
 
-bool GetMyExternalIP2(const CService& addrConnect, const char* pszGet, const char* pszKeyword, CNetAddr& ipRet)
+bool IsReachable(enum Network net)
 {
-    SOCKET hSocket;
-    if (!ConnectSocket(addrConnect, hSocket))
-        return error("GetMyExternalIP() : connection to %s failed", addrConnect.ToString().c_str());
-
-    send(hSocket, pszGet, strlen(pszGet), MSG_NOSIGNAL);
-
-    string strLine;
-    while (RecvLine(hSocket, strLine))
-    {
-        if (strLine.empty()) // HTTP response is separated from headers by blank line
-        {
-            while (true)
-            {
-                if (!RecvLine(hSocket, strLine))
-                {
-                    closesocket(hSocket);
-                    return false;
-                }
-                if (pszKeyword == NULL)
-                    break;
-                if (strLine.find(pszKeyword) != string::npos)
-                {
-                    strLine = strLine.substr(strLine.find(pszKeyword) + strlen(pszKeyword));
-                    break;
-                }
-            }
-            closesocket(hSocket);
-            if (strLine.find("<") != string::npos)
-                strLine = strLine.substr(0, strLine.find("<"));
-            strLine = strLine.substr(strspn(strLine.c_str(), " \t\n\r"));
-            while (strLine.size() > 0 && isspace(strLine[strLine.size()-1]))
-                strLine.resize(strLine.size()-1);
-            CService addr(strLine,0,true);
-            printf("GetMyExternalIP() received [%s] %s\n", strLine.c_str(), addr.ToString().c_str());
-            if (!addr.IsValid() || !addr.IsRoutable())
-                return false;
-            ipRet.SetIP(addr);
-            return true;
-        }
-    }
-    closesocket(hSocket);
-    return error("GetMyExternalIP() : connection closed");
+    LOCK(cs_mapLocalHost);
+    return vfReachable[net] && !vfLimited[net];
 }
 
-// We now get our external IP from the IRC server first and only use this as a backup
-bool GetMyExternalIP(CNetAddr& ipRet)
+// Learning our public address from our peers
+//
+// Every peer tells us, in its version message, the address it sees us at.
+// Behind a home router no local interface has the public address, so without
+// UPnP or -externalip we would never know it, and we would rarely advertise
+// ourselves, so other wallets have a hard time finding us. (This used to ask
+// checkip.dyndns.org at a hard-coded old IP address; this does the same job
+// without a website.)
+//
+// One peer could lie, so an address is only taken once outbound peers in at
+// least PEER_LOCAL_MIN_VOTES different network groups (/16s) report it. It is
+// stored with our listen port, not the outgoing port the peer saw. If our
+// public IP changes later, the new one replaces it the same way.
+static const unsigned int PEER_LOCAL_MIN_VOTES = 2;
+static const unsigned int PEER_LOCAL_MAX_CANDIDATES = 64;
+static CCriticalSection cs_peerLocal;
+static map<CNetAddr, set<vector<unsigned char> > > mapPeerLocalVotes;
+static CNetAddr addrPeerLocal;          // address currently learned from peers
+static bool fPeerLocalOwned = false;    // true if we added it to mapLocalHost
+static bool fLocalAddressChanged = false;
+
+bool LearnLocalFromPeer(CNode* pnode, const CAddress& addrMe)
 {
-    CService addrConnect;
-    const char* pszGet;
-    const char* pszKeyword;
+    if (!fDiscover || pnode->fInbound)
+        return false;
+    if (!pnode->addr.IsRoutable() || !addrMe.IsRoutable() || IsLimited(addrMe))
+        return false;
 
-    for (int nLookup = 0; nLookup <= 1; nLookup++)
-    for (int nHost = 1; nHost <= 2; nHost++)
+    CNetAddr ip(addrMe);
+    CNetAddr addrOld;
+    bool fRemoveOld = false;
     {
-        // We should be phasing out our use of sites like these.  If we need
-        // replacements, we should ask for volunteers to put this simple
-        // php file on their web server that prints the client IP:
-        //  <?php echo $_SERVER["REMOTE_ADDR"]; ?>
-        if (nHost == 1)
-        {
-            addrConnect = CService("91.198.22.70",80); // checkip.dyndns.org
+        LOCK(cs_peerLocal);
+        if (addrPeerLocal.IsValid() && ip == addrPeerLocal)
+            return false;
+        if (mapPeerLocalVotes.size() >= PEER_LOCAL_MAX_CANDIDATES && !mapPeerLocalVotes.count(ip))
+            mapPeerLocalVotes.clear();
+        set<vector<unsigned char> >& setVoters = mapPeerLocalVotes[ip];
+        setVoters.insert(pnode->addr.GetGroup());
+        if (setVoters.size() < PEER_LOCAL_MIN_VOTES)
+            return false;
 
-            if (nLookup == 1)
-            {
-                CService addrIP("checkip.dyndns.org", 80, true);
-                if (addrIP.IsValid())
-                    addrConnect = addrIP;
-            }
-
-            pszGet = "GET / HTTP/1.1\r\n"
-                     "Host: checkip.dyndns.org\r\n"
-                     "User-Agent: bitFlowers\r\n"
-                     "Connection: close\r\n"
-                     "\r\n";
-
-            pszKeyword = "Address:";
-        }
-        else if (nHost == 2)
-        {
-            addrConnect = CService("74.208.43.192", 80); // www.showmyip.com
-
-            if (nLookup == 1)
-            {
-                CService addrIP("www.showmyip.com", 80, true);
-                if (addrIP.IsValid())
-                    addrConnect = addrIP;
-            }
-
-            pszGet = "GET /simple/ HTTP/1.1\r\n"
-                     "Host: www.showmyip.com\r\n"
-                     "User-Agent: bitFlowers\r\n"
-                     "Connection: close\r\n"
-                     "\r\n";
-
-            pszKeyword = NULL; // Returns just IP address
-        }
-
-        if (GetMyExternalIP2(addrConnect, pszGet, pszKeyword, ipRet))
-            return true;
+        addrOld = addrPeerLocal;
+        fRemoveOld = fPeerLocalOwned && addrOld.IsValid();
+        addrPeerLocal = ip;
+        mapPeerLocalVotes.clear();
     }
 
-    return false;
-}
-
-void ThreadGetMyExternalIP(void* parg)
-{
-    // Make this thread recognisable as the external IP detection thread
-    RenameThread("bitFlowers-ext-ip");
-
-    CNetAddr addrLocalHost;
-    if (GetMyExternalIP(addrLocalHost))
+    CService addrNew(ip, GetListenPort());
+    bool fOwned;
     {
-        printf("GetMyExternalIP() returned %s\n", addrLocalHost.ToStringIP().c_str());
-        AddLocal(addrLocalHost, LOCAL_HTTP);
+        LOCK(cs_mapLocalHost);
+        if (fRemoveOld)
+            mapLocalHost.erase(addrOld);
+        // Leave an address that UPnP, -externalip or an interface already
+        // gave us alone; only one we add here is ours to remove later
+        fOwned = mapLocalHost.count(ip) == 0;
     }
+    AddLocal(addrNew, LOCAL_PEER);
+    {
+        LOCK(cs_peerLocal);
+        fPeerLocalOwned = fOwned;
+        fLocalAddressChanged = true;
+    }
+    if (fRemoveOld)
+        printf("Public address changed from %s to %s (reported by peers)\n", addrOld.ToString().c_str(), addrNew.ToString().c_str());
+    else
+        printf("Public address %s learned from peers\n", addrNew.ToString().c_str());
+    return true;
 }
 
-
-
-
+bool TakeLocalAddressChanged()
+{
+    LOCK(cs_peerLocal);
+    bool fChanged = fLocalAddressChanged;
+    fLocalAddressChanged = false;
+    return fChanged;
+}
 
 void AddressCurrentlyConnected(const CService& addr)
 {
@@ -563,10 +544,45 @@ void CNode::PushVersion()
 
 std::map<CNetAddr, int64_t> CNode::setBanned;
 CCriticalSection CNode::cs_setBanned;
+std::atomic<int> CNode::nLastNodeId(0);
+std::atomic<uint64_t> CNode::nTotalBytesSent(0);
+std::atomic<uint64_t> CNode::nTotalBytesRecv(0);
+
+std::list<std::string> vAddedNodes;
+CCriticalSection cs_vAddedNodes;
+int64_t nStartupTime = GetTime();
 
 void CNode::ClearBanned()
 {
+    LOCK(cs_setBanned);
     setBanned.clear();
+}
+
+void CNode::Ban(const CNetAddr& ip, int64_t nUntil)
+{
+    LOCK(cs_setBanned);
+    if (setBanned[ip] < nUntil)
+        setBanned[ip] = nUntil;
+}
+
+bool CNode::Unban(const CNetAddr& ip)
+{
+    LOCK(cs_setBanned);
+    return setBanned.erase(ip) > 0;
+}
+
+void CNode::GetBanned(std::map<CNetAddr, int64_t>& banned)
+{
+    LOCK(cs_setBanned);
+    int64_t nNow = GetTime();
+    for (std::map<CNetAddr, int64_t>::iterator it = setBanned.begin(); it != setBanned.end(); )
+    {
+        if (it->second <= nNow)
+            setBanned.erase(it++);
+        else
+            ++it;
+    }
+    banned = setBanned;
 }
 
 bool CNode::IsBanned(CNetAddr ip)
@@ -614,6 +630,7 @@ bool CNode::Misbehaving(int howmuch)
 #define X(name) stats.name = name
 void CNode::copyStats(CNodeStats &stats)
 {
+    stats.nodeid = id;
     X(nServices);
     X(nLastSend);
     X(nLastRecv);
@@ -623,7 +640,16 @@ void CNode::copyStats(CNodeStats &stats)
     X(strSubVer);
     X(fInbound);
     X(nStartingHeight);
+    X(nKnownHeight);
     X(nMisbehavior);
+    X(nSendBytes);
+    X(nRecvBytes);
+    stats.dPingTime = ((double)nPingUsecTime) / 1e6;
+    stats.dPingWait = nPingNonceSent ? ((double)(GetTimeMicros() - nPingUsecStart)) / 1e6 : 0;
+    stats.dMinPing = ((double)nMinPingUsecTime) / 1e6;
+    stats.addrLocal = addrLocal.IsValid() ? addrLocal.ToString() : "";
+    stats.fSyncNode = IsSyncNode(this);
+    X(fAddedNode);
 }
 #undef X
 
@@ -683,7 +709,6 @@ int CNetMessage::readHeader(const char *pch, unsigned int nBytes)
 
     // switch state to reading message data
     in_data = true;
-    vRecv.resize(hdr.nMessageSize);
 
     return nCopy;
 }
@@ -692,6 +717,11 @@ int CNetMessage::readData(const char *pch, unsigned int nBytes)
 {
     unsigned int nRemaining = hdr.nMessageSize - nDataPos;
     unsigned int nCopy = std::min(nRemaining, nBytes);
+
+    // Grow the buffer as data arrives (up to 256 KiB ahead) rather than to the
+    // size the header claims, so a peer can't make us set aside 32 MB for free
+    if (vRecv.size() < nDataPos + nCopy)
+        vRecv.resize(std::min(hdr.nMessageSize, nDataPos + nCopy + 256 * 1024));
 
     memcpy(&vRecv[nDataPos], pch, nCopy);
     nDataPos += nCopy;
@@ -718,6 +748,8 @@ void SocketSendData(CNode *pnode)
         int nBytes = send(pnode->hSocket, &data[pnode->nSendOffset], data.size() - pnode->nSendOffset, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (nBytes > 0) {
             pnode->nLastSend = GetTime();
+            pnode->nSendBytes += nBytes;
+            CNode::nTotalBytesSent += nBytes;
             pnode->nSendOffset += nBytes;
             if (pnode->nSendOffset == data.size()) {
                 pnode->nSendOffset = 0;
@@ -792,6 +824,10 @@ void ThreadSocketHandler2(void* parg)
                 {
                     // remove from vNodes
                     vNodes.erase(remove(vNodes.begin(), vNodes.end(), pnode), vNodes.end());
+
+                    // stop syncing from it; ThreadMessageHandler picks another peer
+                    if (pnode == pnodeSync)
+                        pnodeSync = NULL;
 
                     // release outbound grant (if any)
                     pnode->grantOutbound.Release();
@@ -881,7 +917,17 @@ void ThreadSocketHandler2(void* parg)
                         if (!pnode->vSendMsg.empty())
                             FD_SET(pnode->hSocket, &fdsetSend);
                         else
-                            FD_SET(pnode->hSocket, &fdsetRecv);
+                        {
+                            // Stop reading while whole messages are waiting and
+                            // the receive buffer is full; the peer simply waits
+                            // (as in Bitcoin). It used to be disconnected, which
+                            // hit the peer sending us blocks faster than we can
+                            // check them.
+                            TRY_LOCK(pnode->cs_vRecvMsg, lockRecv);
+                            if (lockRecv && (pnode->vRecvMsg.empty() || !pnode->vRecvMsg.front().complete() ||
+                                             pnode->GetTotalRecvSize() <= ReceiveFloodSize()))
+                                FD_SET(pnode->hSocket, &fdsetRecv);
+                        }
                         FD_SET(pnode->hSocket, &fdsetError);
                         hSocketMax = max(hSocketMax, pnode->hSocket);
                         have_fds = true;
@@ -922,6 +968,7 @@ void ThreadSocketHandler2(void* parg)
             SOCKET hSocket = accept(hListenSocket, (struct sockaddr*)&sockaddr, &len);
             CAddress addr;
             int nInbound = 0;
+            int nInboundSameIP = 0;
 
             if (hSocket != INVALID_SOCKET)
                 if (!addr.SetSockAddr((const struct sockaddr*)&sockaddr))
@@ -931,7 +978,11 @@ void ThreadSocketHandler2(void* parg)
                 LOCK(cs_vNodes);
                 BOOST_FOREACH(CNode* pnode, vNodes)
                     if (pnode->fInbound)
+                    {
                         nInbound++;
+                        if ((CNetAddr)pnode->addr == (CNetAddr)addr)
+                            nInboundSameIP++;
+                    }
             }
 
             if (hSocket == INVALID_SOCKET)
@@ -947,6 +998,13 @@ void ThreadSocketHandler2(void* parg)
             else if (CNode::IsBanned(addr))
             {
                 printf("connection from %s dropped (banned)\n", addr.ToString().c_str());
+                closesocket(hSocket);
+            }
+            else if (nInboundSameIP >= MAX_INBOUND_PER_IP && !addr.IsLocal())
+            {
+                // One address could otherwise take every inbound slot. Two
+                // wallets behind one internet connection still both fit.
+                printf("connection from %s dropped (already %d from this address)\n", addr.ToString().c_str(), nInboundSameIP);
                 closesocket(hSocket);
             }
             else
@@ -987,12 +1045,7 @@ void ThreadSocketHandler2(void* parg)
                 TRY_LOCK(pnode->cs_vRecvMsg, lockRecv);
                 if (lockRecv)
                 {
-                    if (pnode->GetTotalRecvSize() > ReceiveFloodSize()) {
-                        if (!pnode->fDisconnect)
-                            printf("socket recv flood control disconnect (%u bytes)\n", pnode->GetTotalRecvSize());
-                        pnode->CloseSocketDisconnect();
-                    }
-                    else {
+                    {
                         // typical socket buffer is 8K-64K
                         char pchBuf[0x10000];
                         int nBytes = recv(pnode->hSocket, pchBuf, sizeof(pchBuf), MSG_DONTWAIT);
@@ -1001,6 +1054,13 @@ void ThreadSocketHandler2(void* parg)
                             if (!pnode->ReceiveMsgBytes(pchBuf, nBytes))
                                 pnode->CloseSocketDisconnect();
                             pnode->nLastRecv = GetTime();
+                            pnode->nRecvBytes += nBytes;
+                            CNode::nTotalBytesRecv += nBytes;
+
+                            // If a whole message is now waiting, wake the message handler instead of letting it
+                            // finish its nap
+                            if (!pnode->vRecvMsg.empty() && pnode->vRecvMsg.front().complete())
+                                WakeMessageHandler();
                         }
                         else if (nBytes == 0)
                         {
@@ -1115,19 +1175,27 @@ void ThreadMapPort2(void* parg)
     devlist = upnpDiscover(2000, multicastif, minissdpdpath, 0);
 #elif MINIUPNPC_API_VERSION < 14
     /* miniupnpc 1.6 */
-    int error = 0;
-    devlist = upnpDiscover(2000, multicastif, minissdpdpath, 0, 0, &error);
-#else
+        int error = 0;
+	devlist = upnpDiscover(2000, multicastif, minissdpdpath, 0, 0, &error);
+    #else
     /* miniupnpc 1.9 */
-    int error = 0;
-    devlist = upnpDiscover(2000, multicastif, minissdpdpath, 0, 0, 2, &error);
-#endif
+        int error = 0;
+	/* the 2 before &error used to be the TTL: how many router hops the search
+       for the router may cross; 4 also finds routers behind an extra router */
+    devlist = upnpDiscover(2000, multicastif, minissdpdpath, 0, 0, 4, &error);
+    #endif
 
     struct UPNPUrls urls;
     struct IGDdatas data;
     int r;
 
+#if MINIUPNPC_API_VERSION >= 18
+    /* miniupnpc 2.2.8+ also reports the WAN address */
+    char wanaddr[64];
+    r = UPNP_GetValidIGD(devlist, &urls, &data, lanaddr, sizeof(lanaddr), wanaddr, sizeof(wanaddr));
+#else
     r = UPNP_GetValidIGD(devlist, &urls, &data, lanaddr, sizeof(lanaddr));
+#endif
     if (r == 1)
     {
         if (fDiscover) {
@@ -1278,9 +1346,19 @@ void ThreadDNSAddressSeed(void* parg)
     printf("ThreadDNSAddressSeed exited\n");
 }
 
+static int QueryDNSSeeds(vector<CAddress> *pvFound = NULL);
+
 void ThreadDNSAddressSeed2(void* parg)
 {
     printf("ThreadDNSAddressSeed started\n");
+    int found = QueryDNSSeeds();
+    printf("%d addresses found from DNS seeds\n", found);
+}
+
+// Look the DNS seed names up and add what they return to the address book.
+// Returns how many addresses were found.
+static int QueryDNSSeeds(vector<CAddress> *pvFound)
+{
     int found = 0;
 
     if (!fTestNet)
@@ -1305,11 +1383,12 @@ void ThreadDNSAddressSeed2(void* parg)
                     }
                 }
                 addrman.Add(vAdd, CNetAddr(strDNSSeed[seed_idx][0], true));
+                if (pvFound)
+                    pvFound->insert(pvFound->end(), vAdd.begin(), vAdd.end());
             }
         }
     }
-
-    printf("%d addresses found from DNS seeds\n", found);
+    return found;
 }
 
 
@@ -1327,6 +1406,23 @@ unsigned int pnSeed[] =
 {
 
 };
+
+// The built-in seed nodes (pnSeed), with a random "last seen" of one to two
+// weeks ago so they don't crowd out fresher addresses
+static vector<CAddress> FixedSeedAddresses()
+{
+    vector<CAddress> vAdd;
+    for (unsigned int i = 0; i < ARRAYLEN(pnSeed); i++)
+    {
+        const int64_t nOneWeek = 7*24*60*60;
+        struct in_addr ip;
+        memcpy(&ip, &pnSeed[i], sizeof(ip));
+        CAddress addr(CService(ip, GetDefaultPort()));
+        addr.nTime = GetTime()-GetRand(nOneWeek)-nOneWeek;
+        vAdd.push_back(addr);
+    }
+    return vAdd;
+}
 
 void DumpAddresses()
 {
@@ -1426,6 +1522,21 @@ void static ThreadStakeMiner(void* parg)
     printf("ThreadStakeMiner exiting, %d threads remaining\n", vnThreadsRunning[THREAD_STAKE_MINER]);
 }
 
+// Outgoing connection attempts that failed, by address: failures in a row and
+// when we last tried. An address that keeps failing is tried less and less
+// often (1, 2, 4 ... minutes, at most an hour apart). Without this, a wallet
+// that knows only a few addresses tried the same dead ones every few
+// seconds. Only used by ThreadOpenConnections2.
+static std::map<CService, std::pair<int, int64_t> > mapConnectFailures;
+
+// How long to leave an address that has failed nFailures times in a row
+static int64_t ConnectRetryDelay(int nFailures)
+{
+    if (nFailures <= 0)
+        return 0;
+    return std::min((int64_t)60 << std::min(nFailures - 1, 6), (int64_t)60 * 60);
+}
+
 void ThreadOpenConnections2(void* parg)
 {
     printf("ThreadOpenConnections started\n");
@@ -1470,25 +1581,11 @@ void ThreadOpenConnections2(void* parg)
         if (fShutdown)
             return;
 
-        // Add seed nodes if IRC isn't working
+        // Add seed nodes if DNS seeds aren't working
+        // (It'll only connect to one or two seed nodes because once it
+        // connects, it'll get a pile of addresses with newer timestamps.)
         if (addrman.size()==0 && (GetTime() - nStart > 60) && !fTestNet)
-        {
-            std::vector<CAddress> vAdd;
-            for (unsigned int i = 0; i < ARRAYLEN(pnSeed); i++)
-            {
-                // It'll only connect to one or two seed nodes because once it connects,
-                // it'll get a pile of addresses with newer timestamps.
-                // Seed nodes are given a random 'last seen time' of between one and two
-                // weeks ago.
-                const int64_t nOneWeek = 7*24*60*60;
-                struct in_addr ip;
-                memcpy(&ip, &pnSeed[i], sizeof(ip));
-                CAddress addr(CService(ip, GetDefaultPort()));
-                addr.nTime = GetTime()-GetRand(nOneWeek)-nOneWeek;
-                vAdd.push_back(addr);
-            }
-            addrman.Add(vAdd, CNetAddr("127.0.0.1"));
-        }
+            addrman.Add(FixedSeedAddresses(), CNetAddr("127.0.0.1"));
 
         //
         // Choose an address to connect to based on most recently seen
@@ -1535,6 +1632,13 @@ void ThreadOpenConnections2(void* parg)
             if (nANow - addr.nLastTry < 600 && nTries < 30)
                 continue;
 
+            // leave addresses that keep failing alone for a while, however
+            // few other addresses we know
+            std::map<CService, std::pair<int, int64_t> >::const_iterator itFail = mapConnectFailures.find(addr);
+            if (itFail != mapConnectFailures.end() &&
+                GetTime() - itFail->second.second < ConnectRetryDelay(itFail->second.first))
+                continue;
+
             // do not allow non-default ports, unless after 50 invalid addresses selected already
             if (addr.GetPort() != GetDefaultPort() && nTries < 50)
                 continue;
@@ -1544,7 +1648,30 @@ void ThreadOpenConnections2(void* parg)
         }
 
         if (addrConnect.IsValid())
-            OpenNetworkConnection(addrConnect, &grant);
+        {
+            int64_t nNow = GetTime();
+            if (OpenNetworkConnection(addrConnect, &grant))
+                mapConnectFailures.erase(addrConnect);
+            else
+            {
+                std::pair<int, int64_t>& fail = mapConnectFailures[addrConnect];
+                fail.first++;
+                fail.second = nNow;
+                if (fail.first >= 2)
+                    printf("connect to %s failed %d times in a row, next try in %d min\n",
+                           addrConnect.ToString().c_str(), fail.first, (int)(ConnectRetryDelay(fail.first) / 60));
+            }
+
+            // Forget failures from long ago, so the map can't grow forever
+            if (mapConnectFailures.size() > 1000)
+                for (std::map<CService, std::pair<int, int64_t> >::iterator it = mapConnectFailures.begin(); it != mapConnectFailures.end(); )
+                {
+                    if (nNow - it->second.second > 2 * 60 * 60)
+                        mapConnectFailures.erase(it++);
+                    else
+                        ++it;
+                }
+        }
     }
 }
 
@@ -1569,75 +1696,306 @@ void ThreadOpenAddedConnections(void* parg)
     printf("ThreadOpenAddedConnections exited\n");
 }
 
+static std::atomic<bool> fWakeAddedConnections(false);
+
+void WakeAddedConnections()
+{
+    fWakeAddedConnections = true;
+}
+
+void GetLocalAddresses(std::vector<std::pair<CService, int> >& vAddr)
+{
+    vAddr.clear();
+    LOCK(cs_mapLocalHost);
+    for (map<CNetAddr, LocalServiceInfo>::const_iterator it = mapLocalHost.begin(); it != mapLocalHost.end(); ++it)
+        vAddr.push_back(std::make_pair(CService(it->first, it->second.nPort), it->second.nScore));
+}
+
+int DisconnectNodes(const std::string& strAddr, int nNodeId)
+{
+    int nFound = 0;
+    LOCK(cs_vNodes);
+    BOOST_FOREACH(CNode* pnode, vNodes)
+    {
+        bool fMatch = (nNodeId >= 0) ? (pnode->id == nNodeId)
+                                     : (pnode->addrName == strAddr || pnode->addr.ToStringIPPort() == strAddr);
+        if (fMatch)
+        {
+            pnode->fDisconnect = true;
+            nFound++;
+        }
+    }
+    return nFound;
+}
+
+// Keeps a connection open to each node in vAddedNodes (from -addnode and the
+// addnode RPC). Compared with the old version: it keeps running when no
+// -addnode was given (so nodes can be added later), resolves names again on
+// every round (a seed whose IP changes is followed), doesn't wait for a free
+// outbound slot (added nodes used to never connect once the 8 outbound slots
+// were taken), and fixes undefined behaviour when skipping connected nodes.
 void ThreadOpenAddedConnections2(void* parg)
 {
     printf("ThreadOpenAddedConnections started\n");
 
-    if (mapArgs.count("-addnode") == 0)
-        return;
+    {
+        LOCK(cs_vAddedNodes);
+        BOOST_FOREACH(const string& strAddNode, mapMultiArgs["-addnode"])
+            if (std::find(vAddedNodes.begin(), vAddedNodes.end(), strAddNode) == vAddedNodes.end())
+                vAddedNodes.push_back(strAddNode);
+    }
 
-    if (HaveNameProxy()) {
-        while(!fShutdown) {
-            BOOST_FOREACH(string& strAddNode, mapMultiArgs["-addnode"]) {
+    while (!fShutdown)
+    {
+        list<string> lAddresses;
+        {
+            LOCK(cs_vAddedNodes);
+            lAddresses = vAddedNodes;
+        }
+
+        if (HaveNameProxy())
+        {
+            // Names can't be resolved here; connect by name through the proxy
+            BOOST_FOREACH(const string& strAddNode, lAddresses)
+            {
+                if (fShutdown)
+                    return;
+                if (FindNode(strAddNode))
+                    continue;
                 CAddress addr;
-                CSemaphoreGrant grant(*semOutbound);
-                OpenNetworkConnection(addr, &grant, strAddNode.c_str());
+                if (OpenNetworkConnection(addr, NULL, strAddNode.c_str()))
+                {
+                    LOCK(cs_vNodes);
+                    CNode* pnode = FindNode(strAddNode);
+                    if (pnode)
+                        pnode->fAddedNode = true;
+                }
                 MilliSleep(500);
             }
-            vnThreadsRunning[THREAD_ADDEDCONNECTIONS]--;
-            MilliSleep(120000); // Retry every 2 minutes
-            vnThreadsRunning[THREAD_ADDEDCONNECTIONS]++;
         }
-        return;
-    }
-
-    vector<vector<CService> > vservAddressesToAdd(0);
-    BOOST_FOREACH(string& strAddNode, mapMultiArgs["-addnode"])
-    {
-        vector<CService> vservNode(0);
-        if(Lookup(strAddNode.c_str(), vservNode, GetDefaultPort(), fNameLookup, 0))
+        else
         {
-            vservAddressesToAdd.push_back(vservNode);
+            // Resolve every entry (an entry can resolve to several addresses)
+            list<vector<CService> > lservAddressesToAdd;
+            BOOST_FOREACH(const string& strAddNode, lAddresses)
             {
-                LOCK(cs_setservAddNodeAddresses);
-                BOOST_FOREACH(CService& serv, vservNode)
-                    setservAddNodeAddresses.insert(serv);
+                vector<CService> vservNode(0);
+                if (Lookup(strAddNode.c_str(), vservNode, GetDefaultPort(), fNameLookup, 0) && !vservNode.empty())
+                {
+                    lservAddressesToAdd.push_back(vservNode);
+                    LOCK(cs_setservAddNodeAddresses);
+                    BOOST_FOREACH(const CService& serv, vservNode)
+                        setservAddNodeAddresses.insert(serv);
+                }
+            }
+
+            // Drop the entries we're already connected to (on any of their addresses)
+            {
+                LOCK(cs_vNodes);
+                for (list<vector<CService> >::iterator it = lservAddressesToAdd.begin(); it != lservAddressesToAdd.end(); )
+                {
+                    bool fConnected = false;
+                    BOOST_FOREACH(CNode* pnode, vNodes)
+                    {
+                        BOOST_FOREACH(const CService& addrNode, *it)
+                            if (pnode->addr == addrNode)
+                            {
+                                fConnected = true;
+                                pnode->fAddedNode = true;
+                                break;
+                            }
+                        if (fConnected)
+                            break;
+                    }
+                    if (fConnected)
+                        it = lservAddressesToAdd.erase(it);
+                    else
+                        ++it;
+                }
+            }
+
+            BOOST_FOREACH(const vector<CService>& vserv, lservAddressesToAdd)
+            {
+                if (fShutdown)
+                    return;
+                // No outbound slot needed: these are connections the user asked for
+                if (OpenNetworkConnection(CAddress(vserv[0]), NULL))
+                {
+                    LOCK(cs_vNodes);
+                    CNode* pnode = FindNode((CService)vserv[0]);
+                    if (pnode)
+                        pnode->fAddedNode = true;
+                }
+                MilliSleep(500);
             }
         }
+
+        // Try again in 2 minutes, or as soon as addnode adds a node
+        vnThreadsRunning[THREAD_ADDEDCONNECTIONS]--;
+        for (int i = 0; i < 120 && !fShutdown && !fWakeAddedConnections; i++)
+            MilliSleep(1000);
+        fWakeAddedConnections = false;
+        vnThreadsRunning[THREAD_ADDEDCONNECTIONS]++;
     }
-    while (true)
+}
+
+// "Find more peers" (two buttons on the Peers tab, and the findpeers RPC).
+// Instead of the normal pace of one address every few seconds, try a list of
+// addresses many at a time, ignoring the usual "tried in the last 10 minutes"
+// wait:
+//   FIND_PEERS_SEEDS: the DNS seeds (looked up again) and the built-in seed nodes
+//   FIND_PEERS_ALL:   every address in the address book (peers.dat), ones we
+//                     have connected to before first
+// Uses the same outbound slots and rules as normal connections (one peer per
+// network group, bans), and stops when the slots are full, the list runs out
+// or the time limit passes.
+static CCriticalSection cs_findPeers;
+static bool fFindingPeers = false;
+static int nFindPeersWorkers = 0;
+static int64_t nFindPeersStarted = 0, nFindPeersMaxSeconds = 0;
+static vector<CAddress> vFindPeersQueue;
+static int nFindPeersTried = 0, nFindPeersConnected = 0;
+static const int FIND_PEERS_WORKERS = 16;
+
+static bool FindPeersNext(CAddress& addrRet)
+{
+    LOCK(cs_findPeers);
+    if (vFindPeersQueue.empty() || GetTime() - nFindPeersStarted > nFindPeersMaxSeconds)
+        return false;
+    addrRet = vFindPeersQueue.back();
+    vFindPeersQueue.pop_back();
+    nFindPeersTried++;
+    return true;
+}
+
+static void ThreadFindPeersWorker()
+{
+    RenameThread("bitFlowers-findpeers");
+    CAddress addr;
+    while (!fShutdown && semOutbound && FindPeersNext(addr))
     {
-        vector<vector<CService> > vservConnectAddresses = vservAddressesToAdd;
-        // Attempt to connect to each IP for each addnode entry until at least one is successful per addnode entry
-        // (keeping in mind that addnode entries can have many IPs if fNameLookup)
+        // skip groups we already have an outbound peer in (checked here, as
+        // another worker may have just connected to one)
+        bool fHaveGroup = false;
         {
             LOCK(cs_vNodes);
             BOOST_FOREACH(CNode* pnode, vNodes)
-                for (vector<vector<CService> >::iterator it = vservConnectAddresses.begin(); it != vservConnectAddresses.end(); it++)
-                    BOOST_FOREACH(CService& addrNode, *(it))
-                        if (pnode->addr == addrNode)
-                        {
-                            it = vservConnectAddresses.erase(it);
-                            it--;
-                            break;
-                        }
+                if (!pnode->fInbound && pnode->addr.GetGroup() == addr.GetGroup())
+                    fHaveGroup = true;
         }
-        BOOST_FOREACH(vector<CService>& vserv, vservConnectAddresses)
+        if (fHaveGroup)
+            continue;
+        CSemaphoreGrant grant(*semOutbound, true);
+        if (!grant)
+            break; // outbound slots are full: nothing more to do
+        if (OpenNetworkConnection(addr, &grant))
         {
-            CSemaphoreGrant grant(*semOutbound);
-            OpenNetworkConnection(CAddress(*(vserv.begin())), &grant);
-            MilliSleep(500);
-            if (fShutdown)
-                return;
+            LOCK(cs_findPeers);
+            nFindPeersConnected++;
         }
-        if (fShutdown)
-            return;
-        vnThreadsRunning[THREAD_ADDEDCONNECTIONS]--;
-        MilliSleep(120000); // Retry every 2 minutes
-        vnThreadsRunning[THREAD_ADDEDCONNECTIONS]++;
-        if (fShutdown)
-            return;
     }
+    LOCK(cs_findPeers);
+    if (--nFindPeersWorkers == 0)
+    {
+        printf("Find more peers: tried %d addresses, connected to %d\n", nFindPeersTried, nFindPeersConnected);
+        vFindPeersQueue.clear();
+        fFindingPeers = false;
+    }
+}
+
+static void ThreadFindPeers(int nMode)
+{
+    RenameThread("bitFlowers-findpeers");
+    vector<CAddress> vList;
+    if (nMode == FIND_PEERS_SEEDS)
+    {
+        printf("Find more peers: trying the seed nodes\n");
+        QueryDNSSeeds(&vList);
+        if (!fTestNet)
+        {
+            vector<CAddress> vFixed = FixedSeedAddresses();
+            vList.insert(vList.end(), vFixed.begin(), vFixed.end());
+            addrman.Add(vFixed, CNetAddr("127.0.0.1"));
+        }
+    }
+    else
+    {
+        printf("Find more peers: trying every known address\n");
+        vList = addrman.GetAll();
+    }
+
+    // drop duplicates and ones we can't use, keeping the order
+    std::set<CService> setSeen;
+    vector<CAddress> vQueue;
+    BOOST_FOREACH(const CAddress& addr, vList)
+    {
+        if (!addr.IsValid() || !addr.IsRoutable() || IsLocal(addr) || IsLimited(addr) || !setSeen.insert(addr).second)
+            continue;
+        vQueue.push_back(addr);
+    }
+    std::reverse(vQueue.begin(), vQueue.end()); // workers take from the back
+
+    LOCK(cs_findPeers);
+    vFindPeersQueue.swap(vQueue);
+    printf("Find more peers: %u addresses to try\n", (unsigned)vFindPeersQueue.size());
+    nFindPeersWorkers = 0;
+    for (int i = 0; i < FIND_PEERS_WORKERS; i++)
+    {
+        try {
+            boost::thread(&ThreadFindPeersWorker).detach();
+            nFindPeersWorkers++;
+        } catch (...) {
+            break; // couldn't start another thread: go with the ones we have
+        }
+    }
+    if (nFindPeersWorkers == 0)
+    {
+        vFindPeersQueue.clear();
+        fFindingPeers = false;
+    }
+}
+
+bool FindMorePeersNow(int nMode)
+{
+    // not before networking has started, and not with -connect (only those peers)
+    if (semOutbound == NULL || (mapArgs.count("-connect") && mapMultiArgs["-connect"].size() > 0))
+        return false;
+    {
+        LOCK(cs_findPeers);
+        if (fFindingPeers)
+            return false;
+        fFindingPeers = true;
+        nFindPeersStarted = GetTime();
+        nFindPeersMaxSeconds = (nMode == FIND_PEERS_SEEDS) ? 60 : 300;
+        nFindPeersTried = nFindPeersConnected = 0;
+        nFindPeersWorkers = 0;
+    }
+    try {
+        boost::thread(boost::bind(&ThreadFindPeers, nMode)).detach();
+    } catch (...) {
+        LOCK(cs_findPeers);
+        fFindingPeers = false;
+        return false;
+    }
+    return true;
+}
+
+bool IsFindingPeers()
+{
+    LOCK(cs_findPeers);
+    return fFindingPeers;
+}
+
+// Wait (up to ~7 s, longer than one connect attempt) for "Find more peers"
+// workers to finish, so none is still connecting while the node shuts down
+static void WaitForFindPeers()
+{
+    {
+        LOCK(cs_findPeers);
+        vFindPeersQueue.clear();
+    }
+    for (int i = 0; i < 70 && IsFindingPeers(); i++)
+        MilliSleep(100);
 }
 
 // if successful, this moves the passed grant to the constructed node
@@ -1700,6 +2058,382 @@ void ThreadMessageHandler(void* parg)
     printf("ThreadMessageHandler exited\n");
 }
 
+// Client version a peer announced in its sub-version, e.g. "/ bitFlowers:3.0.0/"
+// gives 30000 (major*10000 + minor*100 + revision); 0 if it can't be read
+int PeerClientVersion(const CNode* pnode)
+{
+    const std::string& s = pnode->strSubVer;
+    size_t pos = s.rfind(':');
+    if (pos == std::string::npos)
+        return 0;
+    int nMajor = 0, nMinor = 0, nRevision = 0;
+    if (sscanf(s.c_str() + pos + 1, "%d.%d.%d", &nMajor, &nMinor, &nRevision) < 2)
+        return 0;
+    return nMajor * 10000 + nMinor * 100 + nRevision;
+}
+
+// Is this peer new enough that we prefer to download from it? (Every bitFlowers
+// 3.0 wallet already answers getblocks with 500 blocks, so today this prefers them all.) A threshold, not
+// "highest wins", so a peer claiming a made-up higher version gains nothing.
+static bool IsPreferredSyncVersion(const CNode* pnode)
+{
+    return PeerClientVersion(pnode) >= MIN_SYNC_PEER_VERSION;
+}
+
+// A peer's network distance in microseconds: the best (lowest) ping we've
+// measured to it. Not the latest ping: a pong waits behind every block queued
+// ahead of it, so while we're busy checking a batch of blocks the latest ping
+// to the peer we download from can read a minute or more, however close it is.
+// Not measured yet: UNKNOWN_PING_USEC, so a peer we know is close beats one we
+// know nothing about.
+static const int64_t UNKNOWN_PING_USEC = 2 * 1000000;
+static int64_t PeerPingUsec(const CNode* pnode)
+{
+    if (pnode->nMinPingUsecTime > 0)
+        return pnode->nMinPingUsecTime;
+    if (pnode->nPingUsecTime > 0)
+        return pnode->nPingUsecTime;
+    return UNKNOWN_PING_USEC;
+}
+
+// Among peers of the same version tier, the lowest ping wins; equal pings
+// (rare), the one we heard from most recently
+static bool BetterSyncPeer(const CNode* a, const CNode* b)
+{
+    int64_t pa = PeerPingUsec(a), pb = PeerPingUsec(b);
+    if (pa != pb)
+        return pa < pb;
+    return a->nLastRecv > b->nLastRecv;
+}
+
+std::atomic<bool> fCatchingUp(false);
+
+// The highest height a peer could honestly have right now. A peer's height
+// starts as the number it sends when it connects and nothing proves it, so a
+// peer could claim any height. Blocks can't be made much faster than the target
+// spacing, so a claim is capped at our tip plus the blocks that could have been
+// made since our tip's time (at a quarter of the 60 second target spacing),
+// plus a little slack. Once we're synced (tip a few minutes old) the cap sits
+// just above our own height, so made-up heights can't make us think we're
+// behind.
+static const int64_t PLAUSIBLE_BLOCK_SECONDS = 15;
+static const int PLAUSIBLE_HEIGHT_SLACK = 100;
+
+static int MaxPlausibleHeight()
+{
+    int nHeight = nBestHeightUI;          // atomics: safe from any thread
+    int64_t nTipTime = nBestTimeUI;
+    if (nHeight < 0)
+        return std::numeric_limits<int>::max();
+    int64_t nElapsed = std::max((int64_t)0, GetAdjustedTime() - nTipTime);
+    int64_t nMax = (int64_t)nHeight + nElapsed / PLAUSIBLE_BLOCK_SECONDS + PLAUSIBLE_HEIGHT_SLACK;
+    return (int)std::min(nMax, (int64_t)std::numeric_limits<int>::max());
+}
+
+// A peer's height as far as we believe it
+static int PeerHeight(const CNode* pnode)
+{
+    return std::min(pnode->nKnownHeight, MaxPlausibleHeight());
+}
+
+// Which network a peer counts as when peers vote on the chain height: its /16
+// group, or for local and private addresses (which all share one group) the
+// address itself, so wallets on your own network count separately.
+static std::vector<unsigned char> SyncGroup(const CNode* pnode)
+{
+    if (pnode->addr.IsRoutable())
+        return pnode->addr.GetGroup();
+    std::string strIP = pnode->addr.ToStringIP();
+    return std::vector<unsigned char>(strIP.begin(), strIP.end());
+}
+
+// The chain height our peers agree on: the tallest height that usable peers
+// in at least two different networks report, within SYNC_HEIGHT_SLACK of each
+// other. Each network counts once, at its tallest peer: a lone peer far above
+// everyone else is usually on its own fork, and several connections from one
+// network are probably one operator, so neither counts on its own. With one
+// network, its height. Heights are capped at what's plausible (PeerHeight).
+// fAllowLone: once we have everything the agreeing peers have, count a lone
+// taller peer after all (for choosing who to download from; not for deciding
+// whether we are behind). fAllPeers: also count peers we are avoiding as sync
+// peer for now (fUseAvoided is ignored). Called with cs_vNodes held.
+static int AgreedPeerHeight(const vector<CNode*>& vNodesIn, bool fUseAvoided, int64_t nNow, bool fAllowLone = true, bool fAllPeers = false)
+{
+    // Tallest peer of each network
+    std::map<std::vector<unsigned char>, int> mapGroupHeight;
+    BOOST_FOREACH(CNode* pnode, vNodesIn)
+    {
+        if (pnode->fDisconnect || !CanSyncFrom(pnode) || (!fAllPeers && (pnode->nSyncAvoidUntil > nNow) != fUseAvoided))
+            continue;
+        int& nGroupHeight = mapGroupHeight.insert(std::make_pair(SyncGroup(pnode), -1)).first->second;
+        nGroupHeight = std::max(nGroupHeight, PeerHeight(pnode));
+    }
+    if (mapGroupHeight.empty())
+        return -1;
+    std::vector<int> vHeights;
+    for (std::map<std::vector<unsigned char>, int>::const_iterator it = mapGroupHeight.begin(); it != mapGroupHeight.end(); ++it)
+        vHeights.push_back(it->second);
+    std::sort(vHeights.begin(), vHeights.end(), std::greater<int>());
+    if (vHeights.size() == 1)
+        return vHeights[0];
+    int nAgreed = vHeights[1];   // no two networks agree: don't trust the tallest alone
+    for (size_t i = 0; i + 1 < vHeights.size(); i++)
+        if ((int64_t)vHeights[i] - vHeights[i + 1] <= SYNC_HEIGHT_SLACK)
+        {
+            nAgreed = vHeights[i];
+            break;
+        }
+    // Once we have everything the agreeing peers have, a taller peer is the
+    // only way forward, so it counts after all. (If it is on a fork from
+    // before our last checkpoint, its blocks are rejected and it is banned.)
+    // Without this, a node whose other peers are all behind would never get
+    // past them.
+    if (fAllowLone && nAgreed <= nBestHeight)
+        return vHeights[0];
+    return nAgreed;
+}
+
+// Is this peer's height believable next to the others (not a lone outlier)?
+static bool HeightAgreed(const CNode* pnode, int nAgreed)
+{
+    return (int64_t)PeerHeight(pnode) <= (int64_t)nAgreed + SYNC_HEIGHT_SLACK;
+}
+
+int GetAgreedPeerHeight()
+{
+    LOCK(cs_vNodes);
+    return AgreedPeerHeight(vNodes, false, GetTime());
+}
+
+bool IsSyncNode(const CNode* pnode)
+{
+    return pnode == pnodeSync;
+}
+
+void ReleaseSyncNode(CNode* pnode, int64_t nSeconds)
+{
+    pnode->nSyncAvoidUntil = GetTime() + nSeconds;
+    pnode->nSyncReleases++;
+    pnode->ResetBlockPrefetch();
+    LOCK(cs_vNodes);
+    if (pnode == pnodeSync)
+        pnodeSync = NULL;   // ThreadMessageHandler picks a new one
+}
+
+int GetBestPeerHeight()
+{
+    int nBest = -1;
+    LOCK(cs_vNodes);
+    BOOST_FOREACH(CNode* pnode, vNodes)
+        if (pnode->fSuccessfullyConnected && !pnode->fDisconnect)
+            nBest = std::max(nBest, pnode->nKnownHeight);
+    return nBest;
+}
+
+// Pick the peer to download the block chain from. Called with cs_vNodes held.
+//
+// Height comes first: only peers within SYNC_HEIGHT_SLACK blocks of the height
+// peers agree on are candidates, so a new node neither latches onto another
+// node that is itself still syncing nor follows a lone peer on a much taller
+// fork.
+// Then version: a peer of MIN_SYNC_PEER_VERSION or newer is always used if
+// there is one, even one we gave up on a little while ago; an older wallet only
+// when no such peer can serve us at all. Within a tier, the lowest best ping
+// wins.
+static const int MAX_PREFERRED_RETRIES = 3;
+static int64_t nSyncNodeSince = 0;   // when the current sync peer was picked
+static void StartSync(const vector<CNode*>& vNodesIn)
+{
+    // Passes, best first: preferred-version peers, then preferred-version
+    // peers we recently gave up on (see ReleaseSyncNode) unless they've failed
+    // us MAX_PREFERRED_RETRIES times, then older peers, then any peer we gave
+    // up on.
+    int64_t nNow = GetTime();
+    for (int nPass = 0; nPass < 4; nPass++)
+    {
+        bool fPreferredOnly = (nPass < 2);
+        bool fUseAvoided = (nPass % 2 == 1);
+
+        int nMaxHeight = AgreedPeerHeight(vNodesIn, fUseAvoided, nNow);
+        if (nMaxHeight < 0 && fUseAvoided)
+            nMaxHeight = AgreedPeerHeight(vNodesIn, false, nNow);
+        if (nMaxHeight < 0)
+            continue;
+
+        CNode* pnodeNewSync = NULL;
+        BOOST_FOREACH(CNode* pnode, vNodesIn)
+        {
+            if (pnode->fDisconnect || !CanSyncFrom(pnode) || (pnode->nSyncAvoidUntil > nNow) != fUseAvoided)
+                continue;
+            if (fPreferredOnly && (!IsPreferredSyncVersion(pnode) ||
+                                   (fUseAvoided && pnode->nSyncReleases >= MAX_PREFERRED_RETRIES)))
+                continue;
+            if (nPass == 2 && IsPreferredSyncVersion(pnode))
+                continue;
+            if (PeerHeight(pnode) < nMaxHeight - SYNC_HEIGHT_SLACK || !HeightAgreed(pnode, nMaxHeight))
+                continue;
+            if (pnodeNewSync == NULL || BetterSyncPeer(pnode, pnodeNewSync))
+                pnodeNewSync = pnode;
+        }
+        if (pnodeNewSync)
+        {
+            printf("sync: downloading blocks from %s (%s, height %d, ping %d ms; peers agree on %d, us %d)\n",
+                   pnodeNewSync->addrName.c_str(), pnodeNewSync->strSubVer.c_str(),
+                   pnodeNewSync->nKnownHeight, (int)(PeerPingUsec(pnodeNewSync) / 1000), nMaxHeight, nBestHeight);
+            pnodeNewSync->fStartSync = true;
+            pnodeSync = pnodeNewSync;
+            nSyncNodeSince = nNow;
+            return;
+        }
+    }
+}
+
+// The sync peer has sent every block it is known to have. If another peer is
+// clearly further ahead, move to it now rather than waiting for the stall
+// watchdog, which takes two or three minutes to give up. Called with
+// cs_vNodes held.
+static void SwitchIfSyncNodeExhausted(const vector<CNode*>& vNodesIn)
+{
+    if (pnodeSync == NULL || PeerHeight(pnodeSync) > nBestHeight)
+        return;
+    int64_t nNow = GetTime();
+    int nAgreed = AgreedPeerHeight(vNodesIn, false, nNow);
+    BOOST_FOREACH(CNode* pnode, vNodesIn)
+    {
+        if (pnode == pnodeSync || pnode->fDisconnect || !CanSyncFrom(pnode) || pnode->nSyncAvoidUntil > nNow ||
+            !HeightAgreed(pnode, nAgreed))
+            continue;
+        if (PeerHeight(pnode) >= nBestHeight + SYNC_SWITCH_MARGIN)
+        {
+            printf("sync: %s has no more blocks for us (height %d), %s is at %d, switching\n",
+                   pnodeSync->addrName.c_str(), nBestHeight, pnode->addrName.c_str(), pnode->nKnownHeight);
+            pnodeSync->nSyncAvoidUntil = nNow + 10 * 60;
+            pnodeSync = NULL;
+            StartSync(vNodesIn);
+            return;
+        }
+    }
+}
+
+// The sync peer is older than MIN_SYNC_PEER_VERSION but a preferred-version
+// peer that can serve us is connected (even one we gave up on earlier, unless
+// it has failed us MAX_PREFERRED_RETRIES times): switch to it.
+// Only ever from old to new, so it can't flip back and forth. Called with
+// cs_vNodes held.
+static void UpgradeSyncNodeIfOld(const vector<CNode*>& vNodesIn)
+{
+    if (pnodeSync == NULL || IsPreferredSyncVersion(pnodeSync))
+        return;
+    int64_t nNow = GetTime();
+    int nAgreed = AgreedPeerHeight(vNodesIn, false, nNow);
+    BOOST_FOREACH(CNode* pnode, vNodesIn)
+    {
+        if (pnode == pnodeSync || pnode->fDisconnect || !CanSyncFrom(pnode) ||
+            !IsPreferredSyncVersion(pnode) || !HeightAgreed(pnode, nAgreed) || PeerHeight(pnode) <= nBestHeight ||
+            (pnode->nSyncAvoidUntil > nNow && pnode->nSyncReleases >= MAX_PREFERRED_RETRIES))
+            continue;
+        printf("sync: %s (%s) is an older wallet, switching to %s (%s)\n",
+               pnodeSync->addrName.c_str(), pnodeSync->strSubVer.c_str(),
+               pnode->addrName.c_str(), pnode->strSubVer.c_str());
+        pnode->nSyncAvoidUntil = 0;
+        ReleaseSyncNode(pnodeSync, 10 * 60);
+        StartSync(vNodesIn);
+        return;
+    }
+}
+
+// Another peer of the same or a newer version tier is much closer than the
+// sync peer (best pings: at most half, and at least PING_SWITCH_MARGIN_USEC
+// less): move to it. Only after the sync peer has had SYNC_PING_SETTLE seconds,
+// so pings have been measured, and the peer left is avoided for 10 minutes, so
+// this can't flip back and forth. Called with cs_vNodes held.
+static const int64_t PING_SWITCH_MARGIN_USEC = 250 * 1000;
+static const int64_t SYNC_PING_SETTLE = 2 * 60;
+static void SwitchIfSyncNodeSlow(const vector<CNode*>& vNodesIn)
+{
+    if (pnodeSync == NULL)
+        return;
+    int64_t nNow = GetTime();
+    if (nNow - nSyncNodeSince < SYNC_PING_SETTLE)
+        return;
+    int64_t nSyncPing = PeerPingUsec(pnodeSync);
+    bool fSyncPreferred = IsPreferredSyncVersion(pnodeSync);
+    int nAgreed = AgreedPeerHeight(vNodesIn, false, nNow);
+    CNode* pnodeBest = NULL;
+    BOOST_FOREACH(CNode* pnode, vNodesIn)
+    {
+        if (pnode == pnodeSync || pnode->fDisconnect || !CanSyncFrom(pnode) || pnode->nSyncAvoidUntil > nNow ||
+            (fSyncPreferred && !IsPreferredSyncVersion(pnode)) ||
+            !HeightAgreed(pnode, nAgreed) || PeerHeight(pnode) <= nBestHeight ||
+            pnode->nMinPingUsecTime <= 0)
+            continue;
+        int64_t nPing = PeerPingUsec(pnode);
+        if (nPing * 2 <= nSyncPing && nSyncPing - nPing >= PING_SWITCH_MARGIN_USEC &&
+            (pnodeBest == NULL || nPing < PeerPingUsec(pnodeBest)))
+            pnodeBest = pnode;
+    }
+    if (pnodeBest == NULL)
+        return;
+    printf("sync: %s best ping %d ms, %s (%s) is closer at %d ms, switching\n",
+           pnodeSync->addrName.c_str(), (int)(nSyncPing / 1000),
+           pnodeBest->addrName.c_str(), pnodeBest->strSubVer.c_str(), (int)(PeerPingUsec(pnodeBest) / 1000));
+    ReleaseSyncNode(pnodeSync, 10 * 60);
+    StartSync(vNodesIn);
+}
+
+// Catching up from an older wallet because no preferred-version peer is
+// connected: every couple of minutes, drop one older outbound peer that we
+// aren't downloading from, so the connection thread dials a fresh address and
+// may find a newer node. The newest older peer goes, so one slot keeps cycling
+// while the long-standing peers stay. Inbound peers, the sync peer and
+// preferred-version peers are never dropped, and at least 4 outbound
+// connections stay up. Called with cs_vNodes held.
+static const int64_t SEEK_PREFERRED_INTERVAL = 2 * 60;
+static void SeekPreferredSyncPeer(const vector<CNode*>& vNodesIn)
+{
+    static int64_t nLastSeek = 0;
+    if (!fCatchingUp || pnodeSync == NULL || IsPreferredSyncVersion(pnodeSync))
+        return;
+    int64_t nNow = GetTime();
+    if (nNow - nLastSeek < SEEK_PREFERRED_INTERVAL)
+        return;
+    int nOutbound = 0;
+    CNode* pnodeDrop = NULL;
+    BOOST_FOREACH(CNode* pnode, vNodesIn)
+    {
+        if (pnode->fDisconnect || !pnode->fSuccessfullyConnected)
+            continue;
+        if (IsPreferredSyncVersion(pnode))
+            return;                 // UpgradeSyncNodeIfOld will move to it
+        if (pnode->fInbound)
+            continue;
+        nOutbound++;
+        // the newest connection, so the long-standing peers stay
+        if (pnode != pnodeSync && !pnode->fOneShot && (pnodeDrop == NULL || pnode->nTimeConnected > pnodeDrop->nTimeConnected))
+            pnodeDrop = pnode;
+    }
+    nLastSeek = nNow;
+    if (pnodeDrop == NULL || nOutbound <= 4)
+        return;
+    printf("sync: no preferred-version peer connected, dropping %s (%s) to look for one\n",
+           pnodeDrop->addrName.c_str(), pnodeDrop->strSubVer.c_str());
+    pnodeDrop->fDisconnect = true;
+}
+
+// Wakes the message handler when a whole message has arrived
+static boost::mutex mutexMsgProc;
+static boost::condition_variable condMsgProc;
+static bool fMsgProcWake = false;
+
+static void WakeMessageHandler()
+{
+    {
+        boost::lock_guard<boost::mutex> lock(mutexMsgProc);
+        fMsgProcWake = true;
+    }
+    condMsgProc.notify_one();
+}
+
 void ThreadMessageHandler2(void* parg)
 {
     printf("ThreadMessageHandler started\n");
@@ -1712,12 +2446,43 @@ void ThreadMessageHandler2(void* parg)
             vNodesCopy = vNodes;
             BOOST_FOREACH(CNode* pnode, vNodesCopy)
                 pnode->AddRef();
+
+            // Pick a peer to download the chain from if we don't have one, or
+            // move on from one that has nothing more for us
+            if (pnodeSync == NULL)
+                StartSync(vNodesCopy);
+            else
+            {
+                SwitchIfSyncNodeExhausted(vNodesCopy);
+                if (pnodeSync)
+                    UpgradeSyncNodeIfOld(vNodesCopy);
+                if (pnodeSync)
+                    SwitchIfSyncNodeSlow(vNodesCopy);
+                if (pnodeSync)
+                    SeekPreferredSyncPeer(vNodesCopy);
+            }
+
+            // Catching up: well behind the height our peers agree on. If
+            // every peer is at about our height (or we have none), we're not.
+            // A node whose newest block is under an hour old is never far
+            // behind, so it always keeps handing out blocks, whatever heights
+            // peers claim.
+            int nAgreed = AgreedPeerHeight(vNodesCopy, false, GetTime(), false, true);
+            bool fTipOld = nBestTimeUI < GetAdjustedTime() - 60 * 60;
+            bool fNow = fTipOld && nAgreed >= 0 && nBestHeight < nAgreed - CATCHING_UP_BLOCKS;
+            if (fNow != fCatchingUp)
+                printf(fNow ? "Catching up: not handing out blocks until we're synced (us %d, peers %d)\n"
+                            : "Caught up: handing out blocks again (us %d, peers %d)\n",
+                       nBestHeight, nAgreed);
+            fCatchingUp = fNow;
         }
 
         // Poll the connected nodes for messages
         CNode* pnodeTrickle = NULL;
         if (!vNodesCopy.empty())
             pnodeTrickle = vNodesCopy[GetRand(vNodesCopy.size())];
+        // Whether any peer still has work queued once this round is done
+        bool fMoreWork = false;
         BOOST_FOREACH(CNode* pnode, vNodesCopy)
         {
             if (pnode->fDisconnect)
@@ -1727,8 +2492,17 @@ void ThreadMessageHandler2(void* parg)
             {
                 TRY_LOCK(pnode->cs_vRecvMsg, lockRecv);
                 if (lockRecv)
+                {
                     if (!ProcessMessages(pnode))
                         pnode->CloseSocketDisconnect();
+                    // More complete messages are waiting, or blocks it asked
+                    // for are still to be sent: go round again straight away
+                    // instead of sleeping
+                    if (pnode->nSendSize < SendBufferSize() &&
+                        (!pnode->vRecvGetData.empty() ||
+                         (!pnode->vRecvMsg.empty() && pnode->vRecvMsg[0].complete())))
+                        fMoreWork = true;
+                }
             }
             if (fShutdown)
                 return;
@@ -1749,11 +2523,23 @@ void ThreadMessageHandler2(void* parg)
                 pnode->Release();
         }
 
-        // Wait and allow messages to bunch up.
+        // Wait for more to do, unless there's more to do now. The wait ends
+        // as soon as a whole message arrives (WakeMessageHandler): during
+        // sync blocks often arrive one at a time, and each used to wait out
+        // the rest of a 100 ms nap before it was processed, which held the
+        // download to about 10 blocks a second.
         // Reduce vnThreadsRunning so StopNode has permission to exit while
         // we're sleeping, but we must always check fShutdown after doing this.
         vnThreadsRunning[THREAD_MESSAGEHANDLER]--;
-        MilliSleep(100);
+        if (fMoreWork)
+            MilliSleep(1);
+        else
+        {
+            boost::unique_lock<boost::mutex> lock(mutexMsgProc);
+            if (!fMsgProcWake)
+                condMsgProc.wait_for(lock, boost::chrono::milliseconds(100));
+            fMsgProcWake = false;
+        }
         if (fRequestShutdown)
             StartShutdown();
         vnThreadsRunning[THREAD_MESSAGEHANDLER]++;
@@ -1921,9 +2707,7 @@ void static Discover()
     }
 #endif
 
-    // Don't use external IPv4 discovery, when -onlynet="IPv6"
-    if (!IsLimited(NET_IPV4))
-        NewThread(ThreadGetMyExternalIP, NULL);
+    // (Our public address is learned from what peers report: LearnLocalFromPeer)
 }
 
 void StartNode(void* parg)
@@ -1956,9 +2740,6 @@ void StartNode(void* parg)
     if (fUseUPnP)
         MapPort();
 
-    // Get addresses from IRC and advertise ours
-    if (!NewThread(ThreadIRCSeed, NULL))
-        printf("Error: NewThread(ThreadIRCSeed) failed\n");
 
     // Send and receive from sockets, accept connections
     if (!NewThread(ThreadSocketHandler, NULL))
@@ -1997,6 +2778,7 @@ bool StopNode()
     if (semOutbound)
         for (int i=0; i<MAX_OUTBOUND_CONNECTIONS; i++)
             semOutbound->post();
+    WaitForFindPeers();
     do
     {
         int nThreadsRunning = 0;

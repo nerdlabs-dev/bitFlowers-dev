@@ -19,6 +19,9 @@
 #include <QTranslator>
 #include <QSplashScreen>
 #include <QLibraryInfo>
+#include <QDesktopWidget>
+#include <QLabel>
+#include <QVBoxLayout>
 
 #if defined(BITCOIN_NEED_QT_PLUGINS) && !defined(_BITCOIN_QT_PLUGINS_INCLUDED)
 #define _BITCOIN_QT_PLUGINS_INCLUDED
@@ -123,6 +126,16 @@ int main(int argc, char *argv[])
 #endif
 
     Q_INIT_RESOURCE(bitcoin);
+#if QT_VERSION >= 0x050600
+    // Draw the window at the screen's scale (Windows display scaling, 4K and
+    // Retina screens) instead of tiny, with sharp images
+    QApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
+    QApplication::setAttribute(Qt::AA_UseHighDpiPixmaps);
+#endif
+#if QT_VERSION >= 0x050E00
+    // Scale by exactly 125% or 150%, not rounded to 100% or 200%
+    QGuiApplication::setHighDpiScaleFactorRoundingPolicy(Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
+#endif
     QApplication app(argc, argv);
 
     // Install global event filter that makes sure that long tooltips can be word-wrapped
@@ -215,6 +228,9 @@ int main(int argc, char *argv[])
         if (GUIUtil::GetStartOnSystemStartup())
             GUIUtil::SetStartOnSystemStartup(true);
 
+        // Shown while the core shuts down, after the main window is gone
+        QWidget shutdownWindow;
+
         BitcoinGUI window;
         guiref = &window;
         if(AppInit2())
@@ -247,7 +263,30 @@ int main(int argc, char *argv[])
 
                 app.exec();
 
-                window.hide();
+                // Hide every window, not just the main one: the debug window (and
+                // any other dialog left open) used to stay on screen, frozen,
+                // while the core shut down, so the wallet looked hung
+                foreach (QWidget *w, QApplication::topLevelWidgets())
+                    if (w != &shutdownWindow)
+                        w->hide();
+
+                // Shutting down can take a while (flushing the databases, and
+                // while syncing, finishing the blocks being processed); say so
+                shutdownWindow.setWindowTitle(QObject::tr("Elite"));
+                shutdownWindow.setWindowFlags(Qt::Window | Qt::WindowTitleHint | Qt::CustomizeWindowHint);
+                QVBoxLayout *shutdownLayout = new QVBoxLayout(&shutdownWindow);
+                shutdownLayout->addWidget(new QLabel(QObject::tr("Elite is shutting down...") + "<br /><br />" +
+                    QObject::tr("Do not shut down the computer until this window disappears."), &shutdownWindow));
+                shutdownLayout->setContentsMargins(24, 24, 24, 24);
+                // The wallet theme only colours the text; a plain window would be pale on white
+                shutdownWindow.setAttribute(Qt::WA_StyledBackground, true);
+                shutdownWindow.setStyleSheet("QWidget { background: #1c1c1c; } QLabel { color: #dcb768; }");
+                shutdownWindow.adjustSize();
+                shutdownWindow.move(QApplication::desktop()->availableGeometry().center() - shutdownWindow.rect().center());
+                shutdownWindow.show();
+                for (int i = 0; i < 5; i++)
+                    app.processEvents();
+
                 window.setClientModel(0);
                 window.setWalletModel(0);
                 guiref = 0;

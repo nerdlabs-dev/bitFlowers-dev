@@ -3,12 +3,22 @@
 
 #include <QDialog>
 
+#include <vector>
+
 namespace Ui {
     class RPCConsole;
 }
 class ClientModel;
 
 /** Local Bitcoin RPC console. */
+class CNodeStats;
+class TrafficGraphWidget;
+class QLabel;
+class QTableWidget;
+class QPushButton;
+class QPoint;
+class QTextBrowser;
+
 class RPCConsole: public QDialog
 {
     Q_OBJECT
@@ -37,6 +47,17 @@ private slots:
     void on_openDebugLogfileButton_clicked();
     /** display messagebox with program parameters (same as bitcoin-qt --help) */
     void on_showCLOptionsButton_clicked();
+    /** Peers tab: reload the peer list (only while the tab is shown) */
+    void refreshPeers();
+    void showPeerDetails();
+    /** Peers tab: right-click menu (Disconnect) */
+    void showPeerMenu(const QPoint &pos);
+    /** Peers tab: "Try seed nodes" and "Try all known peers" */
+    void trySeedNodes();
+    void tryAllKnownPeers();
+    void updateFindPeersButton();
+    /** Network Traffic tab: read the byte totals for the graph */
+    void sampleTraffic();
 
 public slots:
     void clear();
@@ -61,6 +82,24 @@ private:
     int historyPtr;
 
     void startExecutor();
+
+    // Peers tab
+    QWidget *peersTab;
+    QLabel *peerSummary;
+    QTableWidget *peerTable;
+    QPushButton *seedPeersButton;
+    QPushButton *allPeersButton;
+    QTextBrowser *peerDetails;
+    std::vector<CNodeStats> *peerStats;
+    QString selectedPeer;
+    void setupPeersTab();
+
+    // Network Traffic tab
+    QWidget *trafficTab;
+    TrafficGraphWidget *trafficGraph;
+    QLabel *trafficRecvLabel;
+    QLabel *trafficSentLabel;
+    void setupTrafficTab();
 };
 
 #endif // RPCCONSOLE_H

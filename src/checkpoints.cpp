@@ -61,14 +61,14 @@ namespace Checkpoints
         return checkpoints.rbegin()->first;
     }
 
-    CBlockIndex* GetLastCheckpoint(const std::map<uint256, CBlockIndex*>& mapBlockIndex)
+    CBlockIndex* GetLastCheckpoint(const BlockMap& mapBlockIndex)
     {
         MapCheckpoints& checkpoints = (fTestNet ? mapCheckpointsTestnet : mapCheckpoints);
 
         BOOST_REVERSE_FOREACH(const MapCheckpoints::value_type& i, checkpoints)
         {
             const uint256& hash = i.second;
-            std::map<uint256, CBlockIndex*>::const_iterator t = mapBlockIndex.find(hash);
+            BlockMap::const_iterator t = mapBlockIndex.find(hash);
             if (t != mapBlockIndex.end())
                 return t->second;
         }
@@ -219,6 +219,14 @@ namespace Checkpoints
 
         if (nHeight > pindexSync->nHeight)
         {
+            // Fast path: when both the sync-checkpoint and the new block's parent
+            // are on our main chain, the parent descends from the checkpoint (the
+            // main chain is a single line). Without this, every new block walked
+            // back to the checkpoint one block at a time, which gets slower the
+            // further the chain grows past the checkpoint.
+            if (pindexSync->IsInMainChain() && pindexPrev->IsInMainChain())
+                return true;
+
             // trace back to same height as sync-checkpoint
             const CBlockIndex* pindex = pindexPrev;
             while (pindex->nHeight > pindexSync->nHeight)

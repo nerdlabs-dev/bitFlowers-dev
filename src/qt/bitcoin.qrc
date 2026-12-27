@@ -66,7 +66,7 @@
         <file>res/images/links/youtube.png</file>
     </qresource>
     <qresource prefix="/movies">
-        <file alias="update_spinner">res/movies/update_spinner.mng</file>
+        <file alias="update_spinner">res/movies/update_spinner.gif</file>
         <file alias="bees">res/movies/bees.gif</file>
         <file alias="sun">res/movies/sun.gif</file>
         <file alias="rain_grow">res/movies/rain_grow.gif</file>

@@ -15,6 +15,11 @@
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/filesystem/fstream.hpp>
+// Static Qt on Windows: link the platform plugin into the wallet (not the daemon)
+#if defined(WIN32) && defined(QT_GUI)
+#include <QtPlugin>
+Q_IMPORT_PLUGIN (QWindowsIntegrationPlugin);
+#endif
 
 
 #include <stdio.h>
@@ -35,7 +40,7 @@ CTxMemPool mempool;
 unsigned int nTransactionsUpdated = 0;
 bool nDoGenesis = false;
 
-map<uint256, CBlockIndex*> mapBlockIndex;
+BlockMap mapBlockIndex;
 set<pair<COutPoint, unsigned int> > setStakeSeen;
 libzerocoin::Params* ZCParams;
 
@@ -60,6 +65,8 @@ unsigned int nModifierInterval = 10 * 60;
 int nCoinbaseMaturity = 10;
 CBlockIndex* pindexGenesisBlock = NULL;
 int nBestHeight = -1;
+std::atomic<int> nBestHeightUI(-1);
+std::atomic<int64_t> nBestTimeUI(0);
 
 uint256 nBestChainTrust = 0;
 uint256 nBestInvalidTrust = 0;
@@ -72,6 +79,7 @@ CMedianFilter<int> cPeerBlockCounts(5, 0); // Amount of blocks that other nodes 
 
 map<uint256, CBlock*> mapOrphanBlocks;
 multimap<uint256, CBlock*> mapOrphanBlocksByPrev;
+static size_t nOrphanBlocksSize = 0; // memory used by the blocks in mapOrphanBlocks (serialized size)
 set<pair<COutPoint, unsigned int> > setStakeSeenOrphan;
 
 map<uint256, CTransaction> mapOrphanTransactions;
@@ -466,7 +474,7 @@ int CMerkleTx::SetMerkleBranch(const CBlock* pblock)
     }
 
     // Is the tx in a block that's in the main chain
-    map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hashBlock);
+    BlockMap::iterator mi = mapBlockIndex.find(hashBlock);
     if (mi == mapBlockIndex.end())
         return 0;
     CBlockIndex* pindex = (*mi).second;
@@ -807,7 +815,7 @@ int CMerkleTx::GetDepthInMainChainINTERNAL(CBlockIndex* &pindexRet) const
         return 0;
 
     // Find the block it claims to be in
-    map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hashBlock);
+    BlockMap::iterator mi = mapBlockIndex.find(hashBlock);
     if (mi == mapBlockIndex.end())
         return 0;
     CBlockIndex* pindex = (*mi).second;
@@ -898,7 +906,7 @@ int CTxIndex::GetDepthInMainChain() const
     if (!block.ReadFromDisk(pos.nFile, pos.nBlockPos, false))
         return 0;
     // Find the block in the index
-    map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(block.GetHash());
+    BlockMap::iterator mi = mapBlockIndex.find(block.GetHash());
     if (mi == mapBlockIndex.end())
         return 0;
     CBlockIndex* pindex = (*mi).second;
@@ -1966,6 +1974,8 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew)
     pindexBest = pindexNew;
     pblockindexFBBHLast = NULL;
     nBestHeight = pindexBest->nHeight;
+    nBestHeightUI = nBestHeight;
+    nBestTimeUI = pindexBest->GetBlockTime();
     nBestChainTrust = pindexNew->nChainTrust;
     nTimeBestReceived = GetTime();
     nTransactionsUpdated++;
@@ -2087,7 +2097,7 @@ bool CBlock::AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos, const u
     if (!pindexNew)
         return error("AddToBlockIndex() : new CBlockIndex failed");
     pindexNew->phashBlock = &hash;
-    map<uint256, CBlockIndex*>::iterator miPrev = mapBlockIndex.find(hashPrevBlock);
+    BlockMap::iterator miPrev = mapBlockIndex.find(hashPrevBlock);
     if (miPrev != mapBlockIndex.end())
     {
         pindexNew->pprev = (*miPrev).second;
@@ -2115,7 +2125,7 @@ bool CBlock::AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos, const u
         //return error("AddToBlockIndex() : Rejected by stake modifier checkpoint height=%d, modifier=0x%016" PRIx64, pindexNew->nHeight, nStakeModifier);
 
     // Add to mapBlockIndex
-    map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.insert(make_pair(hash, pindexNew)).first;
+    BlockMap::iterator mi = mapBlockIndex.insert(make_pair(hash, pindexNew)).first;
     if (pindexNew->IsProofOfStake())
         setStakeSeen.insert(make_pair(pindexNew->prevoutStake, pindexNew->nStakeTime));
     pindexNew->phashBlock = &((*mi).first);
@@ -2246,7 +2256,7 @@ bool CBlock::AcceptBlock()
         return error("AcceptBlock() : block already in mapBlockIndex");
 
     // Get prev block index
-    map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hashPrevBlock);
+    BlockMap::iterator mi = mapBlockIndex.find(hashPrevBlock);
     if (mi == mapBlockIndex.end())
         return DoS(10, error("AcceptBlock() : prev block not found"));
     CBlockIndex* pindexPrev = (*mi).second;
@@ -2274,6 +2284,12 @@ bool CBlock::AcceptBlock()
     // Check that the block chain matches the known block chain up to a checkpoint
     if (!Checkpoints::CheckHardened(nHeight, hash))
         return DoS(100, error("AcceptBlock() : rejected by hardened checkpoint lock-in at %d", nHeight));
+
+    // Don't accept a fork from the main chain below the last checkpoint we
+    // already have (as in Bitcoin): a peer sending one is on another chain
+    CBlockIndex* pcheckpoint = Checkpoints::GetLastCheckpoint(mapBlockIndex);
+    if (pcheckpoint && nHeight < pcheckpoint->nHeight)
+        return DoS(100, error("AcceptBlock() : forked chain older than last checkpoint (height %d, checkpoint %d)", nHeight, pcheckpoint->nHeight));
 
     uint256 hashProof;
     // Verify hash target and signature of coinstake tx
@@ -2317,9 +2333,13 @@ bool CBlock::AcceptBlock()
     if (!AddToBlockIndex(nFile, nBlockPos, hashProof))
         return error("AcceptBlock() : AddToBlockIndex failed");
 
-    // Relay inventory, but don't relay old inventory during initial block download
+    // Relay inventory, but don't relay old inventory during initial block download.
+    // While we are still catching up (the block is more than a day old) every
+    // block we add is old news: a peer that is ahead of us already has it, and
+    // a peer behind us can't connect it and only answers with getdata and
+    // getblocks requests that keep both nodes busy.
     int nBlockEstimate = Checkpoints::GetTotalBlocksEstimate();
-    if (hashBestChain == hash)
+    if (hashBestChain == hash && GetBlockTime() > GetAdjustedTime() - 24 * 60 * 60)
     {
         LOCK(cs_vNodes);
         BOOST_FOREACH(CNode* pnode, vNodes)
@@ -2354,6 +2374,88 @@ bool CBlockIndex::IsSuperMajority(int minVersion, const CBlockIndex* pstart, uns
         pstart = pstart->pprev;
     }
     return (nFound >= nRequired);
+}
+
+// Remove one orphan block from the holding area and free it
+static void EraseOrphanBlock(CBlock* pblockOrphan)
+{
+    uint256 hash = pblockOrphan->GetHash();
+    for (multimap<uint256, CBlock*>::iterator mi = mapOrphanBlocksByPrev.lower_bound(pblockOrphan->hashPrevBlock);
+         mi != mapOrphanBlocksByPrev.upper_bound(pblockOrphan->hashPrevBlock); ++mi)
+    {
+        if (mi->second == pblockOrphan)
+        {
+            mapOrphanBlocksByPrev.erase(mi);
+            break;
+        }
+    }
+    mapOrphanBlocks.erase(hash);
+    if (pblockOrphan->IsProofOfStake())
+        setStakeSeenOrphan.erase(pblockOrphan->GetProofOfStake());
+    size_t nSize = ::GetSerializeSize(*pblockOrphan, SER_NETWORK, PROTOCOL_VERSION);
+    nOrphanBlocksSize -= std::min(nSize, nOrphanBlocksSize);
+    delete pblockOrphan;
+}
+
+// Keep the orphan block pool under -maxorphanblocksmib. Nothing limited it
+// before, so out-of-order blocks during sync (or a peer sending junk with
+// unknown parents) could take up any amount of memory. A random orphan that
+// no other orphan builds on is dropped first, so chains being assembled stay
+// intact; anything dropped is simply downloaded again later.
+static void PruneOrphanBlocks()
+{
+    size_t nMaxSize = (size_t)std::max((int64_t)1, GetArg("-maxorphanblocksmib", DEFAULT_MAX_ORPHAN_BLOCKS_MIB)) * 1024 * 1024;
+    while (nOrphanBlocksSize > nMaxSize && !mapOrphanBlocks.empty())
+    {
+        // Pick a random orphan block...
+        map<uint256, CBlock*>::iterator it = mapOrphanBlocks.lower_bound(GetRandHash());
+        if (it == mapOrphanBlocks.end())
+            it = mapOrphanBlocks.begin();
+        CBlock* pblockOrphan = it->second;
+        // ...and while other orphans build on it, move to one of those
+        while (true)
+        {
+            multimap<uint256, CBlock*>::iterator mi = mapOrphanBlocksByPrev.find(pblockOrphan->GetHash());
+            if (mi == mapOrphanBlocksByPrev.end())
+                break;
+            pblockOrphan = mi->second;
+        }
+        printf("PruneOrphanBlocks: dropping orphan %s (orphan pool %" PRIszu " bytes)\n",
+               pblockOrphan->GetHash().ToString().substr(0,20).c_str(), nOrphanBlocksSize);
+        EraseOrphanBlock(pblockOrphan);
+    }
+}
+
+// Sync look-ahead (from FlapX). Block download used to be stop-and-wait: only
+// when the last block of a batch had been checked and stored did we ask for the
+// next batch, then sat idle while the request went out, the list of blocks came
+// back, we asked for them and the peer read them from disk and sent them.
+//
+// Now the next batch is asked for as soon as we know where the current one
+// ends: the request names the batch's last block (which the peer has, though we
+// haven't processed it yet), followed by our usual locator in case the peer has
+// since moved off that block. Only ever one batch ahead (see the "inv" and
+// "block" handlers), so a peer never has to queue more than that for us.
+static void PushGetBlocksAfter(CNode* pnode, const uint256& hashAfter)
+{
+    CBlockLocator locator(pindexBest);
+    locator.PushFront(hashAfter);
+
+    pnode->hashPrefetchFrom = hashAfter;
+    pnode->nLastGetBlocksTime = GetTime();
+    if (fDebug)
+        printf("sync look-ahead: asking %s for the blocks after %s\n", pnode->addrName.c_str(), hashAfter.ToString().substr(0,20).c_str());
+    pnode->PushMessage("getblocks", locator, uint256(0));
+}
+
+// Has the look-ahead already asked this peer for what follows our newest block?
+// Then its end-of-batch signal needs no answer: a second request would only
+// make it list, and us download, the same blocks again.
+static bool LookAheadCovers(const CNode* pnode)
+{
+    return IsSyncNode(pnode) &&
+           (!pnode->vSyncBatchEnds.empty() ||
+            (pnode->hashPrefetchFrom != 0 && pindexBest && pnode->hashPrefetchFrom == pindexBest->GetBlockHash()));
 }
 
 bool ProcessBlock(CNode* pfrom, CBlock* pblock)
@@ -2418,9 +2520,14 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
         }
         mapOrphanBlocks.insert(make_pair(hash, pblock2));
         mapOrphanBlocksByPrev.insert(make_pair(pblock2->hashPrevBlock, pblock2));
+        nOrphanBlocksSize += ::GetSerializeSize(*pblock2, SER_NETWORK, PROTOCOL_VERSION);
+        PruneOrphanBlocks();
+        if (!mapOrphanBlocks.count(hash))
+            return true; // it was the one pruned; it'll be fetched again with its parents
 
-        // Ask this guy to fill in what we're missing
-        if (pfrom)
+        // Ask this guy to fill in what we're missing. (STRICT_SYNC_PEER_VERSION,
+        // off for now: while still downloading the chain, only MIN_SYNC_PEER_VERSION or newer.)
+        if (pfrom && !LookAheadCovers(pfrom) && (!STRICT_SYNC_PEER_VERSION || PeerClientVersion(pfrom) >= MIN_SYNC_PEER_VERSION || !IsInitialBlockDownload()))
         {
             pfrom->PushGetBlocks(pindexBest, GetOrphanRoot(pblock2));
             // ppcoin: getblocks may not obtain the ancestor block rejected
@@ -2440,6 +2547,10 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
     vWorkQueue.push_back(hash);
     for (unsigned int i = 0; i < vWorkQueue.size(); i++)
     {
+        // Connecting a long run of orphans can take a while; let shutdown stop
+        // it (the rest stay in the orphan pool)
+        if (fShutdown)
+            break;
         uint256 hashPrev = vWorkQueue[i];
         for (multimap<uint256, CBlock*>::iterator mi = mapOrphanBlocksByPrev.lower_bound(hashPrev);
              mi != mapOrphanBlocksByPrev.upper_bound(hashPrev);
@@ -2450,6 +2561,8 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
                 vWorkQueue.push_back(pblockOrphan->GetHash());
             mapOrphanBlocks.erase(pblockOrphan->GetHash());
             setStakeSeenOrphan.erase(pblockOrphan->GetProofOfStake());
+            size_t nSize = ::GetSerializeSize(*pblockOrphan, SER_NETWORK, PROTOCOL_VERSION);
+            nOrphanBlocksSize -= std::min(nSize, nOrphanBlocksSize);
             delete pblockOrphan;
         }
         mapOrphanBlocksByPrev.erase(hashPrev);
@@ -2544,7 +2657,7 @@ bool CBlock::CheckBlockSignature() const
 
 bool CheckDiskSpace(uint64_t nAdditionalBytes)
 {
-    uint64_t nFreeBytesAvailable = filesystem::space(GetDataDir()).available;
+    uint64_t nFreeBytesAvailable = boost::filesystem::space(GetDataDir()).available;
 
     // Check for nMinDiskSpace bytes (currently 50MB)
     if (nFreeBytesAvailable < nMinDiskSpace + nAdditionalBytes)
@@ -2560,10 +2673,58 @@ bool CheckDiskSpace(uint64_t nAdditionalBytes)
     return true;
 }
 
-static filesystem::path BlockFilePath(unsigned int nFile)
+// Block files (blkNNNN.dat) live in their own "chain" subdirectory of the
+// data directory, as on FlapX
+boost::filesystem::path GetBlockFileDir()
 {
-    string strBlockFn = strprintf("blk%04u.dat", nFile);
-    return GetDataDir() / strBlockFn;
+    return GetDataDir() / "chain";
+}
+
+boost::filesystem::path BlockFilePath(unsigned int nFile)
+{
+    return GetBlockFileDir() / strprintf("blk%04u.dat", nFile);
+}
+
+bool MigrateBlockFiles(std::string& strError)
+{
+    // Create the chain directory, and move block files written by older
+    // versions straight into the data directory over to it. The block index
+    // records file numbers, not paths, so no reindex is needed.
+    boost::filesystem::path dir = GetBlockFileDir();
+    boost::system::error_code ec;
+    boost::filesystem::create_directories(dir, ec);
+    if (ec)
+    {
+        strError = strprintf("Unable to create %s: %s", dir.string().c_str(), ec.message().c_str());
+        return false;
+    }
+
+    unsigned int nMoved = 0;
+    for (unsigned int nFile = 1; ; nFile++)
+    {
+        boost::filesystem::path pathOld = GetDataDir() / strprintf("blk%04u.dat", nFile);
+        if (!boost::filesystem::exists(pathOld))
+            break;
+        boost::filesystem::path pathNew = BlockFilePath(nFile);
+        if (boost::filesystem::exists(pathNew))
+        {
+            // Never overwrite: two copies of the same file number means
+            // something unexpected happened, so leave it to the user.
+            strError = strprintf("Block file %s exists both in %s and in %s. Move one of them away before starting.",
+                                 pathOld.filename().string().c_str(), GetDataDir().string().c_str(), dir.string().c_str());
+            return false;
+        }
+        boost::filesystem::rename(pathOld, pathNew, ec);
+        if (ec)
+        {
+            strError = strprintf("Unable to move %s to %s: %s", pathOld.string().c_str(), dir.string().c_str(), ec.message().c_str());
+            return false;
+        }
+        nMoved++;
+    }
+    if (nMoved > 0)
+        printf("Moved %u block file(s) into %s\n", nMoved, dir.string().c_str());
+    return true;
 }
 
 FILE* OpenBlockFile(unsigned int nFile, unsigned int nBlockPos, const char* pszMode)
@@ -2596,8 +2757,10 @@ FILE* AppendBlockFile(unsigned int& nFileRet)
             return NULL;
         if (fseek(file, 0, SEEK_END) != 0)
             return NULL;
-        // FAT32 file size max 4GB, fseek and ftell max 2GB, so we must stay under 2GB
-        if (ftell(file) < (long)(0x7F000000 - MAX_SIZE))
+        // Roll over to a new file once this one reaches MAX_BLOCKFILE_SIZE.
+        // A file can exceed it by at most one block (MAX_BLOCK_SIZE), which
+        // keeps every file far below the 2GB fseek/ftell limit.
+        if (ftell(file) < (long)MAX_BLOCKFILE_SIZE)
         {
             nFileRet = nCurrentBlockFile;
             return file;
@@ -2665,12 +2828,11 @@ bool LoadBlockIndex(bool fAllowNew)
         block.hashMerkleRoot = block.BuildMerkleTree();
         block.nVersion = 1;
         block.nTime    = 1545754511;
-        block.nBits    = bnProofOfWorkLimit.GetCompact();
+        // Main net and testnet share this genesis block. Its bits are the main
+        // net limit (24 bits); using the testnet limit here gave another hash,
+        // so -testnet always stopped on the assert below.
+        block.nBits    = 0x1e00ffff;
         block.nNonce   = 9089738;
-        if(fTestNet)
-        {
-            block.nNonce   = 9089738;
-        }
 
 
        if (nDoGenesis && (block.GetHash() != hashGenesisBlock)) {
@@ -2741,7 +2903,7 @@ void PrintBlockTree()
 {
     // pre-compute tree structure
     map<CBlockIndex*, vector<CBlockIndex*> > mapNext;
-    for (map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.begin(); mi != mapBlockIndex.end(); ++mi)
+    for (BlockMap::iterator mi = mapBlockIndex.begin(); mi != mapBlockIndex.end(); ++mi)
     {
         CBlockIndex* pindex = (*mi).second;
         mapNext[pindex->pprev].push_back(pindex);
@@ -2969,6 +3131,95 @@ bool static AlreadyHave(CTxDB& txdb, const CInv& inv)
 // a large 4-byte int at any alignment.
 unsigned char pchMessageStart[4] = { 0xb1, 0xc5, 0xf5, 0xb2 };
 
+// Answer queued getdata requests, stopping once the send buffer is full; the
+// rest are answered on later rounds as the peer reads what we've sent.
+// Requests used to be answered all at once, so a single getdata for thousands
+// of blocks read them all from disk into memory together.
+void static ProcessGetData(CNode* pfrom)
+{
+    LOCK(cs_main);
+    std::deque<CInv>::iterator it = pfrom->vRecvGetData.begin();
+    while (it != pfrom->vRecvGetData.end())
+    {
+        // Don't bother if send buffer is too full to respond anyway
+        if (pfrom->nSendSize >= SendBufferSize())
+            break;
+        if (fShutdown)
+            break;
+
+        const CInv &inv = *it;
+        it++;
+
+        if (inv.type == MSG_BLOCK)
+        {
+            // Send block from disk
+            BlockMap::iterator mi = mapBlockIndex.find(inv.hash);
+            if (mi != mapBlockIndex.end())
+            {
+                CBlock block;
+                block.ReadFromDisk((*mi).second);
+                pfrom->PushMessage("block", block);
+
+                // Trigger them to send a getblocks request for the next batch of inventory
+                if (inv.hash == pfrom->hashContinue)
+                {
+                    // Tell them about our best block so they ask for the next
+                    // batch. PPCoin sent the latest proof-of-work block here,
+                    // which points a downloader that is already past it back
+                    // to an old block, and it then sits waiting for the next
+                    // network block (long sync pauses on coins whose PoW
+                    // blocks are sparse).
+                    // Orphan proof-of-stake blocks are accepted, so the tip
+                    // works fine as the continuation marker.
+                    vector<CInv> vInv;
+                    vInv.push_back(CInv(MSG_BLOCK, hashBestChain));
+                    pfrom->PushMessage("inv", vInv);
+                    pfrom->hashContinue = 0;
+                }
+            }
+        }
+        else if (inv.IsKnownType())
+        {
+            // Send stream from relay memory
+            bool pushed = false;
+            {
+                LOCK(cs_mapRelay);
+                map<CInv, CDataStream>::iterator mi = mapRelay.find(inv);
+                if (mi != mapRelay.end()) {
+                    pfrom->PushMessage(inv.GetCommand(), (*mi).second);
+                    pushed = true;
+                }
+            }
+            if (!pushed && inv.type == MSG_TX) {
+                LOCK(mempool.cs);
+                if (mempool.exists(inv.hash)) {
+                    CTransaction tx = mempool.lookup(inv.hash);
+                    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+                    ss.reserve(1000);
+                    ss << tx;
+                    pfrom->PushMessage("tx", ss);
+                }
+            }
+        }
+
+
+        // Track requests for our stuff
+        Inventory(inv.hash);
+    }
+    pfrom->vRecvGetData.erase(pfrom->vRecvGetData.begin(), it);
+}
+
+// A peer's subversion, as it can safely go in the log (printable characters
+// only, at most 80)
+static std::string LoggableSubVer(const std::string& str)
+{
+    std::string strOut;
+    for (size_t i = 0; i < str.size() && strOut.size() < 80; i++)
+        if (str[i] >= 32 && str[i] < 127)
+            strOut += str[i];
+    return strOut;
+}
+
 bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
 {
     static map<CService, CPubKey> mapReuseKey;
@@ -3011,12 +3262,15 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
             vRecv >> pfrom->strSubVer;
         if (!vRecv.empty())
             vRecv >> pfrom->nStartingHeight;
+        pfrom->nKnownHeight = pfrom->nStartingHeight;
 
         if (pfrom->fInbound && addrMe.IsRoutable())
         {
             pfrom->addrLocal = addrMe;
             SeenLocal(addrMe);
         }
+        // Outbound peers tell us our public address; learn it once enough agree
+        LearnLocalFromPeer(pfrom, addrMe);
 
         // Disconnect if we connected to ourself
         if (nNonce == nLocalHostNonce && nNonce > 1)
@@ -3068,17 +3322,10 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
             }
         }
 
-        // Ask the first connected node for block updates
-        static int nAskedForBlocks = 0;
-        if (!pfrom->fClient && !pfrom->fOneShot &&
-            (pfrom->nStartingHeight > (nBestHeight - 144)) &&
-            (pfrom->nVersion < NOBLKS_VERSION_START ||
-             pfrom->nVersion >= NOBLKS_VERSION_END) &&
-             (nAskedForBlocks < 1 || vNodes.size() <= 1))
-        {
-            nAskedForBlocks++;
-            pfrom->PushGetBlocks(pindexBest, uint256(0));
-        }
+        // Block download: the peer to sync from is picked (and asked for
+        // blocks) by ThreadMessageHandler once version handshakes are done,
+        // see StartSync() in net.cpp. It used to be whichever peer connected
+        // first, for good, even if it was slow or stopped answering.
 
         // Relay alerts
         {
@@ -3096,7 +3343,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
 
         pfrom->fSuccessfullyConnected = true;
 
-        printf("receive version message: version %d, blocks=%d, us=%s, them=%s, peer=%s\n", pfrom->nVersion, pfrom->nStartingHeight, addrMe.ToString().c_str(), addrFrom.ToString().c_str(), pfrom->addr.ToString().c_str());
+        printf("receive version message: %s: version %d, blocks=%d, us=%s, them=%s, peer=%s\n", LoggableSubVer(pfrom->strSubVer).c_str(), pfrom->nVersion, pfrom->nStartingHeight, addrMe.ToString().c_str(), addrFrom.ToString().c_str(), pfrom->addr.ToString().c_str());
 
         cPeerBlockCounts.input(pfrom->nStartingHeight);
 
@@ -3205,6 +3452,26 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
             }
         }
         CTxDB txdb("r");
+
+        // Sync look-ahead: is this a fresh download batch from our sync peer
+        // (many blocks, ending in one we have neither got nor asked for)?
+        // Worked out before the loop below asks for the blocks.
+        bool fNewBatch = false;
+        uint256 hashBatchEnd = 0;
+        if (nLastBlock != (unsigned int)(-1) && IsSyncNode(pfrom))
+        {
+            unsigned int nBlocks = 0;
+            BOOST_FOREACH(const CInv& inv, vInv)
+                if (inv.type == MSG_BLOCK)
+                    nBlocks++;
+            const CInv& invLast = vInv[nLastBlock];
+            if (nBlocks >= SYNC_PREFETCH_MIN_BATCH && !mapAlreadyAskedFor.count(invLast) && !AlreadyHave(txdb, invLast))
+            {
+                fNewBatch = true;
+                hashBatchEnd = invLast.hash;
+            }
+        }
+
         for (unsigned int nInv = 0; nInv < vInv.size(); nInv++)
         {
             const CInv &inv = vInv[nInv];
@@ -3213,25 +3480,65 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
                 return true;
             pfrom->AddInventoryKnown(inv);
 
+            // A peer announcing a block we already have indexed has at least that height
+            if (inv.type == MSG_BLOCK)
+            {
+                BlockMap::iterator mi = mapBlockIndex.find(inv.hash);
+                if (mi != mapBlockIndex.end() && mi->second->nHeight > pfrom->nKnownHeight)
+                    pfrom->nKnownHeight = mi->second->nHeight;
+            }
+
             bool fAlreadyHave = AlreadyHave(txdb, inv);
             if (fDebug)
                 printf("  got inventory: %s  %s\n", inv.ToString().c_str(), fAlreadyHave ? "have" : "new");
 
             if (!fAlreadyHave)
-                pfrom->AskFor(inv);
+            {
+                // Blocks offered by the peer we're syncing from are asked for
+                // straight away. Otherwise a block that was asked of another
+                // peer which never delivered it (disconnected, slow, broken)
+                // was held back for 2 minutes, stalling the whole download.
+                pfrom->AskFor(inv, inv.type == MSG_BLOCK && IsSyncNode(pfrom));
+            }
             else if (inv.type == MSG_BLOCK && mapOrphanBlocks.count(inv.hash)) {
-                pfrom->PushGetBlocks(pindexBest, GetOrphanRoot(mapOrphanBlocks[inv.hash]));
+                if (!LookAheadCovers(pfrom) && (!STRICT_SYNC_PEER_VERSION || PeerClientVersion(pfrom) >= MIN_SYNC_PEER_VERSION || !IsInitialBlockDownload()))
+                    pfrom->PushGetBlocks(pindexBest, GetOrphanRoot(mapOrphanBlocks[inv.hash]));
             } else if (nInv == nLastBlock) {
+                CBlockIndex* pindexInv = mapBlockIndex[inv.hash];
+                if (vInv.size() == 1 && pindexInv && (pindexInv->pnext || pindexInv == pindexBest) &&
+                    pfrom->nKnownHeight > nBestHeight)
+                {
+                    // A lone block inv for a block already on our chain from a peer
+                    // that is ahead of us is the "send me getblocks" signal at the end
+                    // of a batch. Older servers name their last proof-of-work
+                    // block there (403800, the end of PoW), which can be far
+                    // behind, so asking from that block again gets nowhere.
+                    // Continue from our own tip instead (unless the look-ahead
+                    // has already asked for what comes next).
+                    if (!LookAheadCovers(pfrom))
+                        pfrom->PushGetBlocks(pindexBest, uint256(0));
+                }
+                else
                 // In case we are on a very long side-chain, it is possible that we already have
                 // the last block in an inv bundle sent in response to getblocks. Try to detect
                 // this situation and push another getblocks to continue.
-                pfrom->PushGetBlocks(mapBlockIndex[inv.hash], uint256(0));
+                pfrom->PushGetBlocks(pindexInv, uint256(0));
                 if (fDebug)
                     printf("force request: %s\n", inv.ToString().c_str());
             }
 
             // Track requests for our stuff
             Inventory(inv.hash);
+        }
+
+        // Sync look-ahead: with no other batch waiting, ask for the one after
+        // this straight away. (With one already waiting, the next request goes
+        // out when the batch in front has been processed: "block" handler.)
+        if (fNewBatch)
+        {
+            pfrom->vSyncBatchEnds.push_back(hashBatchEnd);
+            if (pfrom->vSyncBatchEnds.size() == 1)
+                PushGetBlocksAfter(pfrom, hashBatchEnd);
         }
     }
 
@@ -3249,63 +3556,12 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
         if (fDebugNet || (vInv.size() != 1))
             printf("received getdata (%" PRIszu " invsz)\n", vInv.size());
 
-        BOOST_FOREACH(const CInv& inv, vInv)
-        {
-            if (fShutdown)
-                return true;
-            if (fDebugNet || (vInv.size() == 1))
+        if (fDebugNet || (vInv.size() == 1))
+            BOOST_FOREACH(const CInv& inv, vInv)
                 printf("received getdata for: %s\n", inv.ToString().c_str());
 
-            if (inv.type == MSG_BLOCK)
-            {
-                // Send block from disk
-                map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(inv.hash);
-                if (mi != mapBlockIndex.end())
-                {
-                    CBlock block;
-                    block.ReadFromDisk((*mi).second);
-                    pfrom->PushMessage("block", block);
-
-                    // Trigger them to send a getblocks request for the next batch of inventory
-                    if (inv.hash == pfrom->hashContinue)
-                    {
-                        // ppcoin: send latest proof-of-work block to allow the
-                        // download node to accept as orphan (proof-of-stake
-                        // block might be rejected by stake connection check)
-                        vector<CInv> vInv;
-                        vInv.push_back(CInv(MSG_BLOCK, GetLastBlockIndex(pindexBest, false)->GetBlockHash()));
-                        pfrom->PushMessage("inv", vInv);
-                        pfrom->hashContinue = 0;
-                    }
-                }
-            }
-            else if (inv.IsKnownType())
-            {
-                // Send stream from relay memory
-                bool pushed = false;
-                {
-                    LOCK(cs_mapRelay);
-                    map<CInv, CDataStream>::iterator mi = mapRelay.find(inv);
-                    if (mi != mapRelay.end()) {
-                        pfrom->PushMessage(inv.GetCommand(), (*mi).second);
-                        pushed = true;
-                    }
-                }
-                if (!pushed && inv.type == MSG_TX) {
-                    LOCK(mempool.cs);
-                    if (mempool.exists(inv.hash)) {
-                        CTransaction tx = mempool.lookup(inv.hash);
-                        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
-                        ss.reserve(1000);
-                        ss << tx;
-                        pfrom->PushMessage("tx", ss);
-                    }
-                }
-            }
-
-            // Track requests for our stuff
-            Inventory(inv.hash);
-        }
+        pfrom->vRecvGetData.insert(pfrom->vRecvGetData.end(), vInv.begin(), vInv.end());
+        ProcessGetData(pfrom);
     }
 
 
@@ -3315,14 +3571,22 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
         uint256 hashStop;
         vRecv >> locator >> hashStop;
 
+        // While we're still catching up ourselves, leave serving the chain to
+        // synced peers: answering means reading and sending a batch of up to
+        // 500 blocks, which slows our own download (on FlapX: 2+ days with 12
+        // connections, 9-10 hours without serving). The peer stays connected
+        // and its stall watchdog moves it to another peer.
+        if (fCatchingUp)
+            return true;
+
         // Find the last block the caller has in the main chain
         CBlockIndex* pindex = locator.GetBlockIndex();
 
         // Send the rest of the chain
         if (pindex)
             pindex = pindex->pnext;
-        int nLimit = 500;
-        //printf("getblocks %d to %s limit %d\n", (pindex ? pindex->nHeight : -1), hashStop.ToString().substr(0,20).c_str(), nLimit);
+        int nLimit = (int)std::max((int64_t)1, std::min((int64_t)2000, GetArg("-blockbatchsize", DEFAULT_BLOCK_BATCH_SIZE)));
+        printf("getblocks %d to %s limit %d\n", (pindex ? pindex->nHeight : -1), hashStop.ToString().substr(0,20).c_str(), nLimit);
         for (; pindex; pindex = pindex->pnext)
         {
             if (pindex->GetBlockHash() == hashStop)
@@ -3334,7 +3598,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
                     pfrom->PushInventory(CInv(MSG_BLOCK, hashBestChain));
                 break;
             }
-            pfrom->PushInventory(CInv(MSG_BLOCK, pindex->GetBlockHash()));
+            pfrom->PushInventoryAgain(CInv(MSG_BLOCK, pindex->GetBlockHash()));
             if (--nLimit <= 0)
             {
                 // When this block is requested, we'll send an inv that'll make them
@@ -3366,11 +3630,14 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
         uint256 hashStop;
         vRecv >> locator >> hashStop;
 
+        if (fCatchingUp)    // as getblocks
+            return true;
+
         CBlockIndex* pindex = NULL;
         if (locator.IsNull())
         {
             // If locator is null, return the hashStop block
-            map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hashStop);
+            BlockMap::iterator mi = mapBlockIndex.find(hashStop);
             if (mi == mapBlockIndex.end())
                 return true;
             pindex = (*mi).second;
@@ -3475,9 +3742,61 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
         CInv inv(MSG_BLOCK, hashBlock);
         pfrom->AddInventoryKnown(inv);
 
+        int64_t nProcessStart = GetTimeMicros();
         if (ProcessBlock(pfrom, &block))
             mapAlreadyAskedFor.erase(inv);
         if (block.nDoS) pfrom->Misbehaving(block.nDoS);
+
+        // Sync look-ahead: that was the last block of the batch in front. If
+        // it became our newest block, the batch went in cleanly: ask for the
+        // batch after the one now downloading. If it didn't (a rejected block,
+        // a fork), or this is no longer the sync peer, drop the look-ahead and
+        // let the normal requests and the stall watchdog take over.
+        if (!pfrom->vSyncBatchEnds.empty() && hashBlock == pfrom->vSyncBatchEnds.front())
+        {
+            pfrom->vSyncBatchEnds.pop_front();
+            if (!IsSyncNode(pfrom) || !pindexBest || pindexBest->GetBlockHash() != hashBlock)
+                pfrom->ResetBlockPrefetch();
+            else if (pfrom->vSyncBatchEnds.size() == 1 && pfrom->vSyncBatchEnds.back() != pfrom->hashPrefetchFrom)
+                PushGetBlocksAfter(pfrom, pfrom->vSyncBatchEnds.back());
+        }
+
+        // While catching up, a line every 1000 blocks with the download speed
+        // and how much of it is our own checking and storing of blocks (the
+        // rest is waiting on peers)
+        static int64_t nSyncLogStart = 0, nSyncLogBusy = 0;
+        static int nSyncLogBlocks = 0, nSyncLogHeight = 0;
+        if (block.GetBlockTime() < GetAdjustedTime() - 24 * 60 * 60)
+        {
+            int64_t nNow = GetTimeMicros();
+            if (nSyncLogStart == 0 || nBestHeight < nSyncLogHeight)
+            {
+                nSyncLogStart = nProcessStart;
+                nSyncLogBusy = 0;
+                nSyncLogBlocks = 0;
+                nSyncLogHeight = nBestHeight;
+            }
+            nSyncLogBusy += nNow - nProcessStart;
+            nSyncLogBlocks++;
+            if (nBestHeight - nSyncLogHeight >= 1000)
+            {
+                double dSecs = std::max((int64_t)1, nNow - nSyncLogStart) / 1e6;
+                printf("sync: height %d, %.0f blocks/s over the last %d, %.2f ms per block checking and storing (%.0f%% of the time)\n",
+                       nBestHeight, (nBestHeight - nSyncLogHeight) / dSecs, nBestHeight - nSyncLogHeight,
+                       nSyncLogBusy / 1000.0 / nSyncLogBlocks, 100.0 * nSyncLogBusy / 1e6 / dSecs);
+                nSyncLogStart = nNow;
+                nSyncLogBusy = 0;
+                nSyncLogBlocks = 0;
+                nSyncLogHeight = nBestHeight;
+            }
+        }
+        else
+            nSyncLogStart = 0;
+
+        // The peer that sent this block has at least its height
+        BlockMap::iterator mi = mapBlockIndex.find(hashBlock);
+        if (mi != mapBlockIndex.end() && mi->second->nHeight > pfrom->nKnownHeight)
+            pfrom->nKnownHeight = mi->second->nHeight;
     }
 
 
@@ -3578,6 +3897,31 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
     }
 
 
+    else if (strCommand == "pong")
+    {
+        // Answer to one of our pings: record the round trip time
+        int64_t nPingUsecEnd = GetTimeMicros();
+        uint64_t nonce = 0;
+        if (vRecv.size() >= sizeof(nonce))
+        {
+            vRecv >> nonce;
+            if (pfrom->nPingNonceSent != 0 && nonce == pfrom->nPingNonceSent)
+            {
+                int64_t nPingUsecTime = nPingUsecEnd - pfrom->nPingUsecStart;
+                if (nPingUsecTime > 0)
+                {
+                    pfrom->nPingUsecTime = nPingUsecTime;
+                    if (pfrom->nMinPingUsecTime == 0 || nPingUsecTime < pfrom->nMinPingUsecTime)
+                        pfrom->nMinPingUsecTime = nPingUsecTime;
+                }
+                pfrom->nPingNonceSent = 0;
+            }
+            else if (nonce == 0)
+                pfrom->nPingNonceSent = 0;  // peer cancelled the ping
+        }
+    }
+
+
     else if (strCommand == "alert")
     {
         CAlert alert;
@@ -3627,6 +3971,10 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
 // requires LOCK(cs_vRecvMsg)
 bool ProcessMessages(CNode* pfrom)
 {
+    // Carry on answering earlier getdata requests first
+    if (!pfrom->vRecvGetData.empty())
+        ProcessGetData(pfrom);
+
     //if (fDebug)
     //    printf("ProcessMessages(%zu messages)\n", pfrom->vRecvMsg.size());
 
@@ -3644,6 +3992,11 @@ bool ProcessMessages(CNode* pfrom)
     while (!pfrom->fDisconnect && it != pfrom->vRecvMsg.end()) {
         // Don't bother if send buffer is too full to respond anyway
         if (pfrom->nSendSize >= SendBufferSize())
+            break;
+
+        // Answer queued getdata requests before reading new messages, so
+        // replies go out in the order they were asked for
+        if (!pfrom->vRecvGetData.empty())
             break;
 
         // get next message
@@ -3738,6 +4091,20 @@ bool ProcessMessages(CNode* pfrom)
 }
 
 
+bool CanSyncFrom(const CNode* pnode)
+{
+    // A full node, not a one-shot connection, not far behind us, and a
+    // version that serves blocks. (How tall it is compared with the other
+    // peers is up to StartSync in net.cpp.)
+    // (STRICT_SYNC_PEER_VERSION, off for now: also MIN_SYNC_PEER_VERSION or newer)
+    return !pnode->fClient && !pnode->fOneShot && pnode->nVersion != 0 &&
+           (!STRICT_SYNC_PEER_VERSION || PeerClientVersion(pnode) >= MIN_SYNC_PEER_VERSION) &&
+           pnode->fSuccessfullyConnected &&
+           (pnode->nKnownHeight > (nBestHeight - 144)) &&
+           (pnode->nVersion < NOBLKS_VERSION_START ||
+            pnode->nVersion >= NOBLKS_VERSION_END);
+}
+
 bool SendMessages(CNode* pto, bool fSendTrickle)
 {
     TRY_LOCK(cs_main, lockMain);
@@ -3746,14 +4113,124 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
         if (pto->nVersion == 0)
             return true;
 
-        // Keep-alive ping. We send a nonce of zero because we don't use it anywhere
-        // right now.
-        if (pto->nLastSend && GetTime() - pto->nLastSend > 30 * 60 && pto->vSendMsg.empty()) {
+        // Ping every 2 minutes (or when the ping RPC asks), with a random
+        // nonce, so the round trip can be measured from the pong (getpeerinfo
+        // pingtime). Also keeps the connection alive. It used to send a
+        // nonce of zero after 30 idle minutes and never read the reply.
+        bool fSendPing = pto->fPingQueued;
+        if (pto->nPingNonceSent == 0 && pto->nPingUsecStart + 2 * 60 * 1000000LL < GetTimeMicros())
+            fSendPing = true;
+        if (fSendPing)
+        {
             uint64_t nonce = 0;
+            while (nonce == 0)
+                RAND_bytes((unsigned char*)&nonce, sizeof(nonce));
+            pto->fPingQueued = false;
+            pto->nPingUsecStart = GetTimeMicros();
             if (pto->nVersion > BIP0031_VERSION)
+            {
+                pto->nPingNonceSent = nonce;
                 pto->PushMessage("ping", nonce);
+            }
             else
+            {
+                // peers before BIP 31 don't answer with a pong
+                pto->nPingNonceSent = 0;
                 pto->PushMessage("ping");
+            }
+        }
+
+        // Start block download from the peer picked as sync peer (StartSync in
+        // net.cpp). It always gets the request, even if we asked it the same
+        // thing before.
+        if (pto->fStartSync)
+        {
+            pto->fStartSync = false;
+            pto->pindexLastGetBlocksBegin = NULL;
+            pto->hashLastGetBlocksEnd = 0;
+            pto->ResetBlockPrefetch();
+            pto->PushGetBlocks(pindexBest, uint256(0));
+        }
+
+        // Sync stall watchdog. If we're still catching up (or this peer said it
+        // was ahead of us), we already asked it for blocks, and no new block has
+        // arrived for SYNC_STALL_TIMEOUT seconds, the answer was probably lost.
+        // PushGetBlocks drops a request identical to the last one, so this
+        // used to wait until someone mined a new block. Ask again, and if the
+        // sync peer stays stuck, switch to another peer.
+        if (pto->pindexLastGetBlocksBegin != NULL &&
+            (pto->nKnownHeight > nBestHeight || IsInitialBlockDownload()))
+        {
+            int64_t nNow = GetTime();
+            if (nNow - nTimeBestReceived > SYNC_STALL_TIMEOUT &&
+                nNow - pto->nLastGetBlocksTime > SYNC_STALL_TIMEOUT)
+            {
+                // Count firings in a row without progress
+                pto->nSyncStalls = (pto->nSyncStallHeight == nBestHeight) ? pto->nSyncStalls + 1 : 1;
+                pto->nSyncStallHeight = nBestHeight;
+
+                if (IsSyncNode(pto) && pto->nSyncStalls >= SYNC_STALLS_BEFORE_SWITCH)
+                {
+                    // Still stuck after asking again: download from another peer
+                    // instead, and leave this one alone for 10 minutes
+                    printf("sync stalled at height %d with %s %d times, switching peer\n",
+                           nBestHeight, pto->addrName.c_str(), pto->nSyncStalls);
+                    pto->nSyncStalls = 0;
+                    pto->nLastGetBlocksTime = nNow;
+                    ReleaseSyncNode(pto, 10 * 60);
+                }
+                else
+                {
+                    printf("sync stalled at height %d (peer %s reported %d), asking again\n",
+                           nBestHeight, pto->addrName.c_str(), pto->nKnownHeight);
+                    pto->pindexLastGetBlocksBegin = NULL;
+                    pto->hashLastGetBlocksEnd = 0;
+                    pto->ResetBlockPrefetch();
+                    pto->PushGetBlocks(pindexBest, uint256(0));
+                }
+            }
+        }
+
+        // Batch continuation fallback. When the sync peer has delivered a batch
+        // and no "ask me for more" signal follows (a batch cut short by an
+        // orphan's stop hash, a lost inv), we used to wait for the next network
+        // block or the 60 s watchdog. Ask for the next batch ourselves after
+        // SYNC_CONTINUE_TIMEOUT, once per height, without touching the
+        // watchdog's timer so real stalls are still caught and acted on.
+        if (IsSyncNode(pto) && pto->pindexLastGetBlocksBegin != NULL &&
+            pto->nKnownHeight > nBestHeight && pto->nSyncContinueHeight != nBestHeight)
+        {
+            int64_t nNow = GetTime();
+            if (nNow - nTimeBestReceived > SYNC_CONTINUE_TIMEOUT &&
+                nNow - pto->nLastGetBlocksTime > SYNC_CONTINUE_TIMEOUT)
+            {
+                if (fDebug)
+                    printf("sync peer %s quiet at height %d, asking for the next batch\n",
+                           pto->addrName.c_str(), nBestHeight);
+                pto->nSyncContinueHeight = nBestHeight;
+                int64_t nLastGetBlocksTime = pto->nLastGetBlocksTime;
+                pto->pindexLastGetBlocksBegin = NULL;
+                pto->hashLastGetBlocksEnd = 0;
+                pto->ResetBlockPrefetch();
+                pto->PushGetBlocks(pindexBest, uint256(0));
+                pto->nLastGetBlocksTime = nLastGetBlocksTime;
+            }
+        }
+
+        // Forget requests older than 15 minutes. Entries for things that never
+        // arrived stayed in mapAlreadyAskedFor forever.
+        static int64_t nLastAskedForPrune = 0;
+        if (GetTime() - nLastAskedForPrune > 5 * 60)
+        {
+            nLastAskedForPrune = GetTime();
+            int64_t nCutoff = (GetTime() - 15 * 60) * 1000000;
+            for (map<CInv, int64_t>::iterator mi = mapAlreadyAskedFor.begin(); mi != mapAlreadyAskedFor.end(); )
+            {
+                if (mi->second < nCutoff)
+                    mapAlreadyAskedFor.erase(mi++);
+                else
+                    ++mi;
+            }
         }
 
         // Resend wallet transactions that haven't gotten in a block yet
@@ -3761,8 +4238,12 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
 
         // Address refresh broadcast
         static int64_t nLastRebroadcast;
-        if (!IsInitialBlockDownload() && (GetTime() - nLastRebroadcast > 24 * 60 * 60))
+        static bool fRebroadcastLocal = false;
+        if (TakeLocalAddressChanged())
+            fRebroadcastLocal = true;  // just learned our public address: tell everyone now
+        if (!IsInitialBlockDownload() && (GetTime() - nLastRebroadcast > 24 * 60 * 60 || fRebroadcastLocal))
         {
+            fRebroadcastLocal = false;
             {
                 LOCK(cs_vNodes);
                 BOOST_FOREACH(CNode* pnode, vNodes)

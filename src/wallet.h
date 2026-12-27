@@ -19,6 +19,11 @@
 #include "walletdb.h"
 
 extern bool fWalletUnlockStakingOnly;
+// Change returns to its source address (see -returnchange)
+extern bool fReturnChangeToSource;
+// A stake is paid back in two pieces when half of it is more than this (coins)
+static const uint64_t DEFAULT_STAKE_SPLIT_THRESHOLD = 10000000;
+static const uint64_t MAX_STAKE_SPLIT_THRESHOLD = 25000000;
 extern bool fConfChange;
 class CAccountingEntry;
 class CWalletTx;
