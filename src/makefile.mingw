@@ -120,3 +120,14 @@ obj/txdb-leveldb.o: leveldb/libleveldb.a
 obj/%.o: %.cpp $(HEADERS)
 	$(CXX) -c $(xCXXFLAGS) -o $@ $<
 
+obj/zerocoin/%.o: zerocoin/%.cpp
+	$(CXX) -c $(xCXXFLAGS) -o $@ $<
+
+bitFlowersd.exe: $(OBJS:obj/%=obj/%)
+	$(CXX) $(xCXXFLAGS) $(LDFLAGS) -o $@ $(LIBPATHS) $^ $(LIBS)
+
+clean:
+	-rm -f bitFlowersd.exe
+	-rm -f obj/*.o obj/zerocoin/*.o
+
+FORCE:
