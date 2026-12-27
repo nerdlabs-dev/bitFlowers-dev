@@ -1,0 +1,104 @@
+# bitFlowers.conf - sample settings for the bitFlowers wallet (bitFlowers-qt)
+# and daemon (bitFlowersd).
+#
+# Where the file goes (create it if it isn't there; the folder is the one
+# holding wallet.dat):
+#   Linux:    ~/.bitFlowers/bitFlowers.conf
+#   Windows:  %APPDATA%\bitFlowers\bitFlowers.conf
+#             (type %APPDATA%\bitFlowers in the Explorer address bar)
+#   macOS:    ~/Library/Application Support/bitFlowers/bitFlowers.conf
+#
+# One setting per line; lines starting with # are ignored. Restart the
+# wallet after changing anything. Every setting is optional: delete
+# what you don't need. To turn a setting on, remove the # in front of it.
+
+# ======================================================================
+# Network
+# ======================================================================
+
+# Accept connections from other wallets (helps the network; open or
+# forward port 56740 on your router for it to work from outside).
+listen=1
+port=56740
+
+# Open the port on your router automatically with UPnP (1 = yes).
+upnp=1
+
+# Most peers to keep at once.
+maxconnections=125
+
+# Extra nodes to connect to, besides the built-in seed nodes. One per line,
+# address or IP, optionally :port. Add your own always-on nodes here.
+#addnode=p1.crypto-city.com
+#addnode=p2.crypto-city.com
+#addnode=p3.crypto-city.com
+#addnode=p4.crypto-city.com
+
+# Connect ONLY to these nodes and nothing else (e.g. a node behind your
+# own main node). Leave off for normal use.
+#connect=192.168.1.10
+
+# Your public IP, if other wallets should be told about it (seed nodes).
+#externalip=203.0.113.25
+
+# ======================================================================
+# Staking
+# ======================================================================
+
+# Stake while the wallet is open and unlocked (1 = on, the default).
+staking=1
+
+# Coins to always keep out of staking, so they're free to spend.
+#reservebalance=0
+
+# Ignore inputs smaller than this when making transactions (default 0).
+#mininput=0
+
+# ======================================================================
+# Performance
+# ======================================================================
+
+# Block database cache in MB (default 100). More speeds up syncing if the
+# machine has memory to spare; don't go below 100.
+dbcache=100
+
+# ======================================================================
+# RPC: for bitFlowersd, the explorer, pools, bots and the command line.
+# Not needed for normal use of bitFlowers-qt. (On its first start the wallet
+# writes a bitFlowers.conf with a random login already filled in.)
+# ======================================================================
+
+# Accept RPC commands (bitFlowersd always does; bitFlowers-qt only with this).
+#server=1
+
+# The user name and password RPC callers must use. Pick a long random
+# password; anyone with it can spend from the wallet.
+#rpcuser=petalrpc
+#rpcpassword=change-this-to-a-long-random-password
+
+# RPC port (default 22246).
+#rpcport=22246
+
+# Who may use RPC. This machine only, by default; add other machines or
+# your LAN if needed. Never open RPC to the internet.
+#rpcallowip=127.0.0.1
+#rpcallowip=192.168.1.*
+
+# Run a command for each new block or each wallet transaction
+# (%s is replaced by the block hash / transaction id).
+#blocknotify=/path/to/script %s
+#walletnotify=/path/to/script %s
+
+# ======================================================================
+# Daemon (bitFlowersd) only
+# ======================================================================
+
+# Run in the background when started by hand. Leave this off when bitFlowersd
+# runs as a system service (the explorer setup): the service starts it
+# with -daemon=0 anyway.
+#daemon=1
+
+# Add the date and time to each debug.log line, and keep debug.log small
+# by trimming it at each start.
+logtimestamps=1
+shrinkdebugfile=1

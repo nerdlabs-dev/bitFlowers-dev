@@ -20,9 +20,9 @@ on:
   push:
     branches: [ main, modern-linux-build ]
     tags: [ 'v*' ]
-    paths-ignore: [ '**.md', 'doc/**', 'README', 'INSTALL', 'UPDATE-LOG' ]
+    paths-ignore: [ '**.md', 'doc/**', 'README', 'INSTALL', 'UPDATE-LOG', 'contrib/explorer/**' ]
   pull_request:
-    paths-ignore: [ '**.md', 'doc/**', 'README', 'INSTALL', 'UPDATE-LOG' ]
+    paths-ignore: [ '**.md', 'doc/**', 'README', 'INSTALL', 'UPDATE-LOG', 'contrib/explorer/**' ]
   workflow_dispatch:
     inputs:
       release_tag:

@@ -1,0 +1,30 @@
+bitFlowers Update Log
+=====================
+
+
+Modern build (version numbers unchanged: client 3.0.0.0, protocol 3000000)
+
+Nothing about the coin changes: same rewards, rules, genesis, checkpoints, ports and seeds. It runs next to existing 3.0 wallets.
+
+Builds - OpenSSL 3, Boost 1.66 and newer, Berkeley DB 5.3, C++17, GCC 13, Qt 5.15, miniupnpc 2.2.8+
+Builds - GitHub Actions for Linux, Ubuntu 18.04, Windows 64-bit and 32-bit, macOS (Apple Silicon and Intel)
+Faster sync - sync peer picked by agreed height and lowest ping, replaced when it stalls or a much closer one turns up
+Faster sync - the next batch of blocks is requested while the current one is being checked
+Faster sync - no handing out blocks while still catching up
+Faster sync - 100 MB database cache (-dbcache), 25 MiB block files in a "chain" folder (existing files are moved, no resync)
+Faster startup - the block index is a hash table, chain trust is worked out on every CPU core
+Fix - a peer sending blocks faster than they could be checked was disconnected; now it waits
+Fix - signatures are read with Bitcoin's lenient parser: current OpenSSL refuses encodings older wallets accept, which could have split new wallets from old ones
+Fix - an error while making a stake closed the wallet, or stopped staking until the next restart
+Fix - closing the wallet could wait on the staking thread for up to 20 seconds
+Fix - -testnet stopped on the genesis block
+Memory - orphan blocks and transactions capped, old requests forgotten, message buffers grow as data arrives instead of to the size a peer claims
+Changed - change goes back to the address it came from, so a wallet backup always covers it (-returnchange=0 for a new address each time); it isn't listed as a payment
+Changed - public address learned from peers; IRC and the old "what is my IP" sites removed
+Changed - key pool is 1000 keys (was 100)
+Added - bitFlowers.conf with a random RPC login is written on the first start (RPC stays off in the wallet until server=1)
+Added - RPC for block explorers (eIquidus): getblock and getrawtransaction verbosity, getblockchaininfo, getblockheader, gettxout, gettxoutsetinfo, getmempoolinfo, getnetworkhashps, getsupply, getmaxmoney, getdescriptorinfo, deriveaddresses
+Added - RPC: getwalletinfo, getnetworkinfo, getnettotals, ping, addnode, getaddednodeinfo, disconnectnode, setban, listbanned, clearbanned, findpeers, uptime, getstakereport
+Added - block explorer profile: contrib/explorer (settings, theme, logos)
+Wallet look - the window can be resized; sync bar with time left and blocks a minute; stake report under Information
+Wallet look - Debug window: Peers tab (find peers, right-click to disconnect) and Network Traffic tab

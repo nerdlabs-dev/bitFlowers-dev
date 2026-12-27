@@ -27,94 +27,46 @@ Twitter
 https://twitter.com/Cryptocitycom
 
 
+## Building
 
+GitHub Actions builds every push: open the latest run under **Actions** and
+download the files at the bottom of its page (Linux, Ubuntu 18.04, Windows
+64-bit and 32-bit, macOS).
 
------------------
-### **To build on Linux (Ubuntu 18.04)** 
------------------
+To build on Ubuntu 22.04 or 24.04:
 
-If you are unfamiliar with building a coin project from a github repo on a Linux virtual machine, this video below (click link) will guide you with this process. It is important to isolate a build environment on a virtual machine, so that the dependencies do not intefere with your primary OS. Once you have completed the guide, you can move on to the *bitFlowers* build process. 
+```
+sudo apt-get install build-essential git libssl-dev libdb++-dev libboost-all-dev \
+    libminiupnpc-dev libqrencode-dev qtbase5-dev qttools5-dev-tools
+git clone -b modern-linux-build https://github.com/nerdlabs-dev/bitFlowers-dev
+cd bitFlowers-dev
+```
 
-https://www.crypto-city.com/video/play/1282/how-to-install-ubuntu-18-04-on-virtualbox-with-guest-additions/
+Daemon (`src/bitFlowersd`):
 
------------------
+```
+cd src
+make -f makefile.unix -j$(nproc) USE_UPNP=1
+```
 
-#### *1. Installing dependencies* 
------------------
-sudo apt-get install build-essential libtool autotools-dev automake pkg-config libssl-dev libevent-dev bsdmainutils python3 -y 
+Wallet (`bitFlowers-qt`):
 
-sudo apt-get install software-properties-common -y
+```
+qmake -qt=qt5 USE_UPNP=1 USE_QRCODE=1 bitFlowers-qt.pro
+make -j$(nproc)
+```
 
-sudo add-apt-repository ppa:bitcoin/bitcoin
+## Upgrading
 
-sudo apt-get update
+Back up `wallet.dat` first. Existing `blk*.dat` files are moved into a `chain`
+folder on the first start; nothing has to be downloaded again. An older wallet
+looks for them in the data folder itself, so to go back to one, move them
+out of `chain` again and use the `wallet.dat` backup.
 
-sudo apt-get install libdb4.8-dev libdb4.8++-dev -y
+## Running a node, explorer or pool
 
-sudo apt-get install libminiupnpc-dev -y
-
-sudo apt-get install libzmq3-dev -y
-
-sudo apt-get install libqt5gui5 libqt5core5a libqt5dbus5 qttools5-dev qttools5-dev-tools libprotobuf-dev protobuf-compiler -y
-
-sudo apt-get install libqt4-dev libprotobuf-dev protobuf-compiler -y
-
-sudo apt-get install libqrencode-dev -y
-
-sudo apt-get install libboost-all-dev -y
-
-sudo apt-get install libssl1.0 -y
-
-sudo apt-get install qtcreator
-
-sudo apt-get install build-essential libgl1-mesa-dev
-
-sudo apt install git
-
-git clone https://github.com/crypto-city/bitflowers
-
------------------
-
-#### *2. Compiling* 
-
------------------
-
-#### **go to repo directory**
-
-qmake bitFlowers-qt.pro
-
-make clean
-
-make 
-
------------------
-
-#### **to compile the daemon**
-
-go to repo > src
-
-sudo make -f makefile.unix USE_UPNP=1
-
------------------
-
-#### *3. Running the bitFlowers core wallet* 
-
------------------
-
-#### **to run**
-
-./bitFlowers-qt
-
------------------
-
-#### *inquiries: crypto-city.com
-
------------------
-
-
-
-
-
-
-
-
+- Network port 56740, RPC port 22246 (testnet 46740 and 22245)
+- Settings: [doc/bitFlowers.conf.sample](doc/bitFlowers.conf.sample). A
+  `bitFlowers.conf` with a random RPC login is written on the first start.
+- Block explorer (eIquidus): [doc/explorer-setup.md](doc/explorer-setup.md)
+- What changed: [UPDATE-LOG](UPDATE-LOG)

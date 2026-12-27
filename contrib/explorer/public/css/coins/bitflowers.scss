@@ -1,0 +1,351 @@
+/*
+  bitFlowers explorer theme (shared_pages.custom_css = "coins/bitflowers.scss")
+  Loads after the base theme (set "shared_pages.theme" to "Darkly").
+  Same layout as the FlapX look (custom.scss), in the colours of the
+  bitFlowers wallet's "bitFlowers" theme and coin logo:
+    navy  - the wallet window      green  - the petals and the buttons
+    orange - the coin, headers    silver - the coin's rim
+  Written as plain CSS so it compiles with any Sass version.
+*/
+
+:root {
+  --petal-space:        #031d44;
+  --petal-space-2:      #062553;
+  --petal-panel:        #07285a;
+  --petal-panel-hover:  #0b3570;
+  --petal-border:       #1c4a80;
+  --petal-green:         #3ddc97;
+  --petal-green-2:         #2bbf80;
+  --petal-orange:        #f7931e;
+  --petal-silver:       #dbddde;
+  --petal-text:         #eef2f8;
+  --petal-muted:        #9fb0cf;
+
+  --bs-body-bg:         var(--petal-space);
+  --bs-body-color:      var(--petal-text);
+  --bs-border-color:    var(--petal-border);
+  --bs-link-color:      var(--petal-green);
+  --bs-link-hover-color: var(--petal-green-2);
+  --bs-primary:         #3ddc97;
+  --bs-primary-rgb:     61, 220, 151;
+  --bs-success:         #2ecc71;
+  --bs-success-rgb:     46, 204, 113;
+  --bs-info:            #f7931e;
+  --bs-info-rgb:        247, 147, 30;
+}
+
+/* ---------- page background: deep navy ---------- */
+
+html, body {
+  background-color: var(--petal-space);
+  color: var(--petal-text);
+}
+
+body {
+  background-image: radial-gradient(ellipse at 50% -20%, #0b3570 0%, var(--petal-space) 60%);
+  background-attachment: fixed;
+}
+
+a, a:link, a:visited {
+  color: var(--petal-green);
+  text-decoration: none;
+}
+
+a:hover, a:focus, a:active {
+  color: var(--petal-green-2);
+}
+
+::selection {
+  background: rgba(61, 220, 151, 0.35);
+  color: #ffffff;
+}
+
+/* ---------- header / menu ---------- */
+
+.navbar, #main-header, .side-header, #side-offcanvas, .offcanvas {
+  background-color: rgba(3, 29, 68, 0.92) !important;
+  backdrop-filter: blur(6px);
+  border-bottom: 1px solid var(--petal-border);
+}
+
+.side-header, #side-offcanvas {
+  border-bottom: 0;
+  border-right: 1px solid var(--petal-border);
+}
+
+.navbar .nav-link, .side-nav .nav-link {
+  color: var(--petal-silver) !important;
+  border-radius: 6px;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.navbar .nav-link:hover, .navbar .nav-link:focus,
+.side-nav .nav-link:hover, .side-nav .nav-link:focus {
+  color: var(--petal-green) !important;
+  background-color: rgba(61, 220, 151, 0.08);
+}
+
+.navbar .nav-item.active > .nav-link,
+.navbar .nav-link.active,
+.side-nav .nav-link.active {
+  color: var(--petal-space) !important;
+  background: linear-gradient(90deg, var(--petal-green), var(--petal-green-2));
+  font-weight: 600;
+}
+
+.navbar .nav-item.active .nav-icon,
+.side-nav .nav-link.active .nav-icon {
+  color: var(--petal-space) !important;
+}
+
+.nav-icon {
+  color: var(--petal-orange);
+}
+
+.navbar-brand img, .logo-main {
+  filter: drop-shadow(0 0 8px rgba(61, 220, 151, 0.35));
+}
+
+/* ---------- cards & panels ---------- */
+
+.card, .card-default {
+  background-color: var(--petal-panel);
+  border: 1px solid var(--petal-border) !important;
+  border-radius: 10px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+  overflow: hidden;
+}
+
+.card-header {
+  background: linear-gradient(90deg, rgba(61, 220, 151, 0.14), rgba(247, 147, 30, 0.06)) !important;
+  border-bottom: 1px solid var(--petal-border) !important;
+  color: var(--petal-text);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.card-body {
+  background-color: var(--petal-panel);
+  color: var(--petal-text);
+}
+
+.header-panel, .header-panel .card {
+  border-top: 2px solid var(--petal-green) !important;
+}
+
+.header-panel .card-header {
+  color: var(--petal-muted);
+  text-transform: uppercase;
+  font-size: 0.8rem;
+}
+
+.header-panel .card-body {
+  color: #ffffff;
+  font-size: 1.15rem;
+  font-weight: 600;
+}
+
+/* ---------- tables ---------- */
+
+.table {
+  --bs-table-bg: transparent;
+  --bs-table-color: var(--petal-text);
+  --bs-table-striped-bg: rgba(255, 255, 255, 0.025);
+  --bs-table-striped-color: var(--petal-text);
+  --bs-table-hover-bg: rgba(61, 220, 151, 0.08);
+  --bs-table-hover-color: #ffffff;
+  --bs-table-border-color: var(--petal-border);
+  color: var(--petal-text);
+  border-color: var(--petal-border);
+}
+
+.table > thead > tr > th, .table thead th {
+  background-color: var(--petal-space-2) !important;
+  color: var(--petal-orange) !important;
+  text-transform: uppercase;
+  font-size: 0.78rem;
+  letter-spacing: 0.05em;
+  border-bottom: 1px solid var(--petal-border) !important;
+}
+
+.table > :not(:first-child), .table-group-divider {
+  border-top: 1px solid var(--petal-green) !important;
+}
+
+.table-bordered, .table-bordered > :not(caption) > * > * {
+  border-color: var(--petal-border) !important;
+}
+
+/* ---------- forms & search ---------- */
+
+.form-control, .form-select, input[type="search"], .dataTables_filter input, .dataTables_length select {
+  background-color: var(--petal-space-2) !important;
+  color: var(--petal-text) !important;
+  border: 1px solid var(--petal-border) !important;
+  border-radius: 8px;
+}
+
+.form-control:focus, .form-select:focus, input[type="search"]:focus {
+  border-color: var(--petal-green) !important;
+  box-shadow: 0 0 0 0.2rem rgba(61, 220, 151, 0.25) !important;
+}
+
+.form-control::placeholder {
+  color: var(--petal-muted);
+}
+
+/* ---------- buttons ---------- */
+
+.btn-primary, .btn-success {
+  background: linear-gradient(90deg, var(--petal-green), var(--petal-green-2));
+  border: 0;
+  color: var(--petal-space) !important;
+  font-weight: 600;
+}
+
+.btn-primary:hover, .btn-primary:focus,
+.btn-success:hover, .btn-success:focus {
+  filter: brightness(1.1);
+  color: var(--petal-space) !important;
+}
+
+.btn-outline-primary, .btn-default, .btn-secondary {
+  background-color: transparent;
+  border: 1px solid var(--petal-green);
+  color: var(--petal-green);
+}
+
+.btn-outline-primary:hover, .btn-default:hover, .btn-secondary:hover {
+  background-color: rgba(61, 220, 151, 0.12);
+  color: #ffffff;
+}
+
+/* ---------- pagination ---------- */
+
+.pagination .page-link, .dataTables_paginate .page-link {
+  background-color: var(--petal-space-2);
+  border-color: var(--petal-border);
+  color: var(--petal-green);
+}
+
+.pagination .page-item.active .page-link, .dataTables_paginate .page-item.active .page-link {
+  background: linear-gradient(90deg, var(--petal-green), var(--petal-green-2));
+  border-color: transparent;
+  color: var(--petal-space);
+  font-weight: 600;
+}
+
+.pagination .page-item.disabled .page-link {
+  background-color: var(--petal-space);
+  color: var(--petal-muted);
+}
+
+.dataTables_info, .dataTables_length, .dataTables_filter {
+  color: var(--petal-muted) !important;
+}
+
+/* ---------- badges & status colours ---------- */
+
+.badge.bg-primary, .badge.text-bg-primary {
+  background-color: var(--petal-green) !important;
+  color: var(--petal-space) !important;
+}
+
+.badge.bg-success, .badge.text-bg-success, .text-bg-success {
+  background-color: var(--petal-green-2) !important;
+  color: var(--petal-space) !important;
+}
+
+.badge.bg-info, .badge.text-bg-info {
+  background-color: var(--petal-orange) !important;
+}
+
+.text-success {
+  color: var(--petal-green-2) !important;
+}
+
+.text-primary {
+  color: var(--petal-green) !important;
+}
+
+.text-muted {
+  color: var(--petal-muted) !important;
+}
+
+/* ---------- tabs ---------- */
+
+.nav-tabs {
+  border-bottom-color: var(--petal-border);
+}
+
+.nav-tabs .nav-link {
+  color: var(--petal-silver);
+}
+
+.nav-tabs .nav-link.active {
+  background-color: var(--petal-panel);
+  border-color: var(--petal-border) var(--petal-border) var(--petal-panel);
+  color: var(--petal-green);
+}
+
+/* ---------- tooltips & dropdowns ---------- */
+
+.tooltip-inner {
+  background-color: var(--petal-space-2);
+  border: 1px solid var(--petal-green);
+  color: var(--petal-text);
+}
+
+.dropdown-menu {
+  background-color: var(--petal-panel);
+  border: 1px solid var(--petal-border);
+}
+
+.dropdown-item {
+  color: var(--petal-text);
+}
+
+.dropdown-item:hover, .dropdown-item:focus {
+  background-color: rgba(61, 220, 151, 0.12);
+  color: var(--petal-green);
+}
+
+/* ---------- footer ---------- */
+
+.footer, #footer-container {
+  background-color: rgba(3, 29, 68, 0.95) !important;
+  border-top: 1px solid var(--petal-border);
+  color: var(--petal-muted);
+}
+
+.footer .social-link, .footer a {
+  color: var(--petal-silver);
+}
+
+.footer .social-link:hover, .footer a:hover {
+  color: var(--petal-green);
+}
+
+/* ---------- scrollbars ---------- */
+
+* {
+  scrollbar-color: var(--petal-border) var(--petal-space);
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--petal-space);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--petal-border);
+  border-radius: 6px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--petal-orange);
+}
